@@ -17,7 +17,12 @@ class Puzzle(
     val accepted: Set<Int>,
     /** Points lost by the best move that is not accepted. */
     val gap: Float,
+    /** Playout profiles for the moves a player is likely to try, keyed by action. */
+    val profiles: MutableMap<Int, Profile> = HashMap(),
 ) {
+    /** The first move that is not accepted as correct. */
+    val runnerUp get() = actions.first { it !in accepted }
+
     val best get() = actions[0]
     fun lossOf(action: Int): Float {
         if (action in accepted) return 0f
@@ -46,6 +51,8 @@ class PuzzleGenerator(private val net: Net, tables: RowTables, threads: Int, see
     private val sim = Sim(net, seed xor 0x2545F491L)
     private val deck = IntArray(52) { it }
 
+    /** Playouts behind each move's explanation profile. */
+    var profileSeeds = 2000
     var lineSeeds = 384
     var deepSeeds = 6000
     /** A move within this many points of the best counts as equally good. */
@@ -117,10 +124,36 @@ class PuzzleGenerator(private val net: Net, tables: RowTables, threads: Int, see
             }
         }
         if (gap == Float.MAX_VALUE || gap > obviousGap) return null
+        // Profile the plausible moves now so the explanation is instant later.
+        val toProfile = (0 until n).filter { res.rollouts[it] > 0 }.take(8).map { res.actions[it] }.toIntArray()
+        val profs = deepSearch.profile(sim, 0, deck, pos, k, toProfile, profileSeeds)
+        val profiles = HashMap<Int, Profile>()
+        for (i in toProfile.indices) profiles[toProfile[i]] = profs[i]
         return Puzzle(
             sim.boards[0].copy(), sim.boards[1].copy(), sim.disc[0].copyOf(sim.nDisc[0]),
             IntArray(k) { deck[pos + it] }, street, heroFirst,
-            res.actions, res.values, res.rollouts, accepted, gap,
+            res.actions, res.values, res.rollouts, accepted, gap, profiles,
         )
+    }
+
+    /**
+     * Explains [puzzle]'s best move against [chosen] (or against the runner-up
+     * when [chosen] was correct). A move nobody expected is profiled on the spot.
+     */
+    fun explain(puzzle: Puzzle, chosen: Int): Explanation {
+        val correct = chosen in puzzle.accepted
+        val other = if (correct) puzzle.runnerUp else chosen
+        val best = puzzle.profiles.getValue(puzzle.best)
+        val prof = puzzle.profiles.getOrPut(other) {
+            val s = Sim(net, 1)
+            s.reset()
+            for (p in 0..1) {
+                val b = if (p == 0) puzzle.hero else puzzle.opponent
+                for (r in 0..2) for (c in b.row(r)) s.place(p, r, c)
+            }
+            for (c in puzzle.heroDiscards) s.discard(0, c)
+            deepSearch.profile(s, 0, puzzle.dealt, 0, puzzle.dealt.size, intArrayOf(other), 600)[0]
+        }
+        return Explainer.explain(best, prof, !correct)
     }
 }

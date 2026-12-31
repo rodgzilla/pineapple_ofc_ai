@@ -59,6 +59,14 @@ within 0.15 points of it, in which case it also counts as correct. Positions
 that are ambiguous, or where the best move is obvious (runner-up more than
 3 points behind), are discarded. `trainer puzzles` prints sample puzzles.
 
+After you answer, the app explains the best move. The explanation is built
+from the playouts themselves, with fixed sentence templates and no language
+model: for the best move and for yours it records how each row ended, how
+often the hand fouled or reached fantasyland, and how the points split into
+royalties, row points, foul penalties and fantasyland. It then reports what
+the best move is building row by row and which of those components account
+for the difference, largest first.
+
 ### Measured strength
 
 All matches are duplicate (every deal played twice with seats swapped).

@@ -345,6 +345,15 @@ fun puzzles(o: Map<String, String>) {
             val d = p.dealt.indices.joinToString(" ") { c -> Cards.str(p.dealt[c]) + ">" + "TMBx"[Actions.dest(a, c)] }
             println("   %-22s %+.2f  (%d rollouts)".format(d, p.values[j], p.rollouts[j]))
         }
+        if (o["all"] != null) for (a in p.actions) try { gen.explain(p, a) } catch (e: Throwable) { println("FAILED for action $a: $e"); e.printStackTrace(System.out); break }
+        val worst = p.actions.last()
+        for (other in listOf(p.best, p.runnerUp, worst).distinct()) {
+            val e = gen.explain(p, other)
+            println("  -- vs " + (if (other == p.best) "runner-up (answered correctly)" else if (other == worst) "worst move" else "runner-up as your move"))
+            if (other == p.best) e.plan.forEach { println("     plan: $it") }
+            e.reasons.forEach { println("     why:  $it") }
+            println("     " + e.table.joinToString("  ") { "${it.first} ${it.second}/${it.third}" })
+        }
     }
     gen.shutdown()
 }

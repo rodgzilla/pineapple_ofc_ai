@@ -104,6 +104,10 @@ class ViewModelTest {
             assertTrue(a.lines.isNotEmpty() && a.lines[0].accepted)
             assertTrue(a.lines.any { it.yours })
             assertEquals(a.correct, a.loss == 0f)
+            val explained = await(vm, "explanation") { it.training!!.plan.isNotEmpty() }.training!!
+            assertEquals(4, explained.plan.size)
+            assertTrue(explained.reasons.isNotEmpty())
+            assertEquals(4, explained.table.size)
             vm.nextPuzzle()
         }
         assertEquals(TrainStage.SUMMARY, vm.state.value.training?.stage)

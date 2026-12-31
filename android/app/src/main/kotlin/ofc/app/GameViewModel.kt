@@ -57,6 +57,13 @@ data class TrainingUi(
     val correct: Boolean = false,
     val loss: Float = 0f,
     val lines: List<MoveLine> = emptyList(),
+    /** Generated explanation; empty while it is still being worked out. */
+    val plan: List<String> = emptyList(),
+    val reasons: List<String> = emptyList(),
+    /** Label, best move's figure, compared move's figure. */
+    val table: List<Triple<String, String, String>> = emptyList(),
+    /** What the best move is compared with: "Yours" or "Runner-up". */
+    val comparedWith: String = "",
 )
 
 data class UiState(
@@ -304,7 +311,7 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
                 humanFirst = p.heroFirst, street = p.street,
                 dealt = p.dealt.toList(), dests = List(p.dealt.size) { -1 }, selected = 0,
                 aiNew = emptySet(), showdown = null, feedback = null, hintBusy = false,
-                training = t.copy(stage = TrainStage.PUZZLE, index = i, street = p.street, lines = emptyList()),
+                training = t.copy(stage = TrainStage.PUZZLE, index = i, street = p.street, lines = emptyList(), plan = emptyList(), reasons = emptyList(), table = emptyList()),
             )
         }
     }
@@ -332,8 +339,21 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
                 training = t.copy(
                     stage = TrainStage.ANSWER, correct = correct, loss = loss, lines = lines,
                     solved = t.solved + if (correct) 1 else 0, lossSum = t.lossSum + loss,
+                    plan = emptyList(), reasons = emptyList(), table = emptyList(),
+                    comparedWith = if (correct) "Runner-up" else "Yours",
                 ),
             )
+        }
+        // Usually instant (profiled while the set was prepared); an unexpected move takes a moment.
+        val index = t.index
+        viewModelScope.launch(engine) {
+            val e = try { generator?.explain(p, chosen) } catch (ex: Exception) { null }
+            _state.update { st ->
+                val cur = st.training
+                if (cur == null || cur.stage != TrainStage.ANSWER || cur.index != index) st
+                else if (e == null) st.copy(training = cur.copy(plan = listOf("No explanation is available for this position.")))
+                else st.copy(training = cur.copy(plan = e.plan, reasons = e.reasons, table = e.table))
+            }
         }
     }
 

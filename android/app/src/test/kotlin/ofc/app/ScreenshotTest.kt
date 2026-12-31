@@ -91,6 +91,21 @@ class ScreenshotTest {
                 MoveLine("Q♥ top, 2♣ bottom, discard 5♦", 3.2f, false, true),
                 MoveLine("2♣ bottom, 5♦ middle, discard Q♥", 1.1f, false, false),
             ),
+            comparedWith = "Yours",
+            reasons = listOf(
+                "Collects more royalties (4.1 vs 2.9 per hand, mostly on the bottom: a flush there 41% vs 22%): +1.2 pts.",
+                "Fantasyland more often (38% vs 35% for yours): +0.3 pts.",
+            ),
+            table = listOf(
+                Triple("Fantasyland", "38%", "35%"), Triple("Fouls", "21%", "20%"),
+                Triple("Royalties", "4.1", "2.9"), Triple("Row points", "+0.6", "+0.5"),
+            ),
+            plan = listOf(
+                "Top is settled: a pair — fantasyland if the hand holds up (38%).",
+                "Middle is drawing to trips (9%); otherwise two pair 31% or a pair 55%.",
+                "Bottom is drawing to a flush (41%); otherwise a pair 30% or high card 21%.",
+                "It fouls 21% of the time and reaches fantasyland 38%.",
+            ),
         ),
     ))
 

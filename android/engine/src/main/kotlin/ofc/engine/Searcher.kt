@@ -246,6 +246,59 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
         )
     }
 
+    /**
+     * Plays each of [actions] out [seeds] times (the same deals for all of
+     * them) and records how the hands end. Neither player may be in fantasyland.
+     */
+    @Synchronized
+    fun profile(root: Sim, p: Int, cards: IntArray, off: Int, k: Int, actions: IntArray, seeds: Int): Array<Profile> {
+        val q = 1 - p
+        view.copyViewFrom(root, p)
+        require(!view.hidden[q] && !view.hidden[p])
+        val seen = BooleanArray(52)
+        for (pl in 0..1) for (c in view.boards[pl].c) if (c >= 0) seen[c] = true
+        for (i in 0 until view.nDisc[p]) seen[view.disc[p][i]] = true
+        for (i in 0 until k) seen[cards[off + i]] = true
+        val unknown = (0 until 52).filter { !seen[it] }.toIntArray()
+        val myCount = view.boards[p].count()
+        val street = if (myCount == 0) 1 else (myCount - 5) / 2 + 2
+        val turnP = ArrayList<Int>(); val turnK = ArrayList<Int>()
+        if (view.boards[q].count() == myCount) {
+            turnP.add(q); turnK.add(if (street == 1) 5 else 3)
+            for (s in street + 1..5) { turnP.add(p); turnK.add(3); turnP.add(q); turnK.add(3) }
+        } else {
+            for (s in street + 1..5) { turnP.add(q); turnK.add(3); turnP.add(p); turnK.add(3) }
+        }
+        val tp = turnP.toIntArray(); val tk = turnK.toIntArray()
+        val seedBase = seedCounter.addAndGet(0x9E3779B97F4A7C15uL.toLong())
+        val parts = pool.invokeAll((0 until threads).map { t ->
+            Callable {
+                val w = workers[t]
+                val sim = w.sim
+                val out = Array(actions.size) { Profile() }
+                var s = t
+                while (s < seeds) {
+                    System.arraycopy(unknown, 0, w.deck, 0, unknown.size)
+                    Rng(seedBase + s).shuffle(w.deck, unknown.size)
+                    for (ai in actions.indices) {
+                        sim.copyFrom(view)
+                        sim.apply(p, actions[ai], cards, off, k)
+                        var pos = 0
+                        for (i in tp.indices) {
+                            sim.chooseAndApply(tp[i], w.deck, pos, tk[i], 0f)
+                            pos += tk[i]
+                        }
+                        val f = sim.finals()
+                        out[ai].add(f[p], f[q])
+                    }
+                    s += threads
+                }
+                out
+            }
+        }).map { it.get() }
+        return Array(actions.size) { ai -> Profile().also { m -> for (part in parts) m.merge(part[ai]) } }
+    }
+
     private fun mean(a: FloatArray, n: Int): Double {
         var s = 0.0
         for (i in 0 until n) s += a[i]

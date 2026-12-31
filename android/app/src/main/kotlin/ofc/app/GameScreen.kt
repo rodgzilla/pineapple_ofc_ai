@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -112,7 +114,8 @@ fun GameScreen(
                 showdown = state.showdown, player = 1,
             )
 
-            Spacer(Modifier.weight(1f))
+            val answering = tr != null && tr.stage == TrainStage.ANSWER
+            if (answering) Spacer(Modifier.height(8.dp)) else Spacer(Modifier.weight(1f))
             PlayerLabel("You", state.humanFantasy, if (state.humanFirst) "act first" else "")
             val tentative = state.dealt.indices.filter { state.dests[it] >= 0 }
             BoardView(
@@ -123,10 +126,10 @@ fun GameScreen(
                 onTapTentative = onTapDealt,
                 showdown = state.showdown, player = 0,
             )
-            Spacer(Modifier.weight(1f))
+            if (answering) Spacer(Modifier.height(8.dp)) else Spacer(Modifier.weight(1f))
 
             if (tr != null && tr.stage == TrainStage.ANSWER) {
-                AnswerPanel(tr, training.next)
+                AnswerPanel(tr, training.next, Modifier.weight(1f))
             } else if (state.showdown != null) {
                 ShowdownPanel(state, onNextHand)
             } else {
@@ -271,8 +274,8 @@ private fun TrainingPanel(t: TrainingUi, actions: TrainingActions) {
 }
 
 @Composable
-private fun AnswerPanel(t: TrainingUi, onNext: () -> Unit) {
-    Column(Modifier.fillMaxWidth().background(Palette.FeltDark, RoundedCornerShape(12.dp)).padding(12.dp)) {
+private fun AnswerPanel(t: TrainingUi, onNext: () -> Unit, modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxWidth().background(Palette.FeltDark, RoundedCornerShape(12.dp)).padding(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
@@ -285,19 +288,68 @@ private fun AnswerPanel(t: TrainingUi, onNext: () -> Unit) {
             Button(onClick = onNext) { Text(if (t.index + 1 >= t.total) "Finish" else "Next") }
         }
         Spacer(Modifier.height(6.dp))
-        for (l in t.lines) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+        // The explanation can be longer than the space left under the boards: it scrolls.
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            for (l in t.lines) {
+                Row(Modifier.fillMaxWidth().padding(vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        (if (l.accepted) "✓ " else "   ") + l.text + if (l.yours) "  (you)" else "",
+                        color = if (l.accepted) Palette.Win else if (l.yours) Palette.Lose else Palette.Muted,
+                        fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "%+.1f".format(l.value), color = Palette.Cream, fontSize = 13.sp,
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
+                }
+            }
+            if (t.plan.isEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text("Working out the explanation…", color = Palette.Muted, fontSize = 13.sp)
+            } else if (t.table.isEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(t.plan[0], color = Palette.Muted, fontSize = 13.sp)
+            } else {
+                SectionTitle(if (t.correct) "Why it beats the runner-up" else "Why it beats your move")
+                for (r in t.reasons) Bullet(r)
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    Text("", Modifier.weight(1.4f))
+                    Text("Best", Modifier.weight(1f), color = Palette.Win, fontSize = 12.sp, textAlign = TextAlign.End)
+                    Text(t.comparedWith, Modifier.weight(1f), color = Palette.Muted, fontSize = 12.sp, textAlign = TextAlign.End)
+                }
+                for ((label, best, other) in t.table) {
+                    Row(Modifier.fillMaxWidth()) {
+                        Text(label, Modifier.weight(1.4f), color = Palette.Muted, fontSize = 13.sp)
+                        Text(best, Modifier.weight(1f), color = Palette.Cream, fontSize = 13.sp, textAlign = TextAlign.End)
+                        Text(other, Modifier.weight(1f), color = Palette.Cream, fontSize = 13.sp, textAlign = TextAlign.End)
+                    }
+                }
+                SectionTitle("What the best move is building")
+                for (p in t.plan) Bullet(p)
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    (if (l.accepted) "✓ " else "   ") + l.text + if (l.yours) "  (you)" else "",
-                    color = if (l.accepted) Palette.Win else if (l.yours) Palette.Lose else Palette.Muted,
-                    fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    "%+.1f".format(l.value), color = Palette.Cream, fontSize = 13.sp,
-                    modifier = Modifier.padding(start = 8.dp),
+                    "Percentages are how the hand ended across thousands of playouts of this position.",
+                    color = Palette.Muted, fontSize = 11.sp,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text, color = Palette.Gold, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
+    )
+}
+
+@Composable
+private fun Bullet(text: String) {
+    Row(Modifier.padding(vertical = 1.dp)) {
+        Text("•  ", color = Palette.Muted, fontSize = 13.sp)
+        Text(text, color = Palette.Cream, fontSize = 13.sp, lineHeight = 17.sp)
     }
 }
 
