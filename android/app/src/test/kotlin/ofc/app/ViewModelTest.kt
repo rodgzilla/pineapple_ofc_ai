@@ -67,4 +67,50 @@ class ViewModelTest {
         }
         assertTrue("coach feedback should appear", sawFeedback)
     }
+
+    @Test
+    fun trainingModePreparesAndGradesPuzzles() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = GameViewModel(app)
+        await(vm, "match ready") { it.phase == Phase.HUMAN || it.phase == Phase.SHOWDOWN }
+        val before = vm.state.value
+        vm.openTraining()
+        assertEquals(TrainStage.SETUP, vm.state.value.training?.stage)
+        vm.startTraining(5)
+        val end = System.currentTimeMillis() + 600_000
+        while (vm.state.value.training?.stage != TrainStage.PUZZLE) {
+            assertTrue("puzzles not ready in time", System.currentTimeMillis() < end)
+            Thread.sleep(50)
+        }
+        repeat(5) { i ->
+            val s = vm.state.value
+            assertEquals(i, s.training!!.index)
+            assertTrue(s.dealt.size == 5 || s.dealt.size == 3)
+            assertEquals(s.dealt.size, s.dealt.toSet().size)
+            val onBoard = (s.humanRows + s.aiRows).flatten()
+            assertTrue("dealt cards must not already be on the board", s.dealt.none { it in onBoard })
+            var guard = 0
+            while (!vm.state.value.canConfirm) {
+                assertTrue(guard++ < 100)
+                val cur = vm.state.value
+                val row = (2 downTo 0).first { r ->
+                    cur.humanRows[r].size + cur.dests.count { it == r } < intArrayOf(3, 5, 5)[r]
+                }
+                vm.tapRow(row)
+            }
+            vm.confirm()
+            val a = vm.state.value.training!!
+            assertEquals(TrainStage.ANSWER, a.stage)
+            assertTrue(a.lines.isNotEmpty() && a.lines[0].accepted)
+            assertTrue(a.lines.any { it.yours })
+            assertEquals(a.correct, a.loss == 0f)
+            vm.nextPuzzle()
+        }
+        assertEquals(TrainStage.SUMMARY, vm.state.value.training?.stage)
+        vm.closeTraining()
+        val back = await(vm, "back in the match") { it.training == null }
+        assertEquals(before.humanRows, back.humanRows)
+        assertEquals(before.dealt, back.dealt)
+        assertEquals(before.handNumber, back.handNumber)
+    }
 }

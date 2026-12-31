@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
@@ -29,6 +30,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -66,8 +69,17 @@ fun GameScreen(
     onNextHand: () -> Unit,
     onNewMatch: () -> Unit,
     onSettings: (Settings) -> Unit,
+    training: TrainingActions = TrainingActions(),
 ) {
     var showSettings by remember { mutableStateOf(false) }
+    val tr = state.training
+    // Preparing a puzzle set takes minutes: keep the screen (and so the CPU) awake meanwhile.
+    val view = LocalView.current
+    val keepAwake = tr?.stage == TrainStage.LOADING
+    DisposableEffect(keepAwake) {
+        view.keepScreenOn = keepAwake
+        onDispose { view.keepScreenOn = false }
+    }
     BoxWithConstraints(
         Modifier.fillMaxSize().background(Palette.Felt).safeDrawingPadding().padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
@@ -84,11 +96,16 @@ fun GameScreen(
         val aiW = cardW * 0.72f
         val fourColor = state.settings.fourColor
 
+        if (tr != null && tr.stage != TrainStage.PUZZLE && tr.stage != TrainStage.ANSWER) {
+            TrainingPanel(tr, training)
+            return@BoxWithConstraints
+        }
         Column(Modifier.fillMaxSize()) {
-            Header(state, onOpenSettings = { showSettings = true })
+            if (tr != null) TrainingHeader(tr, training.close)
+            else Header(state, onOpenSettings = { showSettings = true }, onTraining = training.open)
             Spacer(Modifier.height(4.dp))
 
-            PlayerLabel("AI", state.aiFantasy, if (!state.humanFirst) "acts first" else "")
+            PlayerLabel(if (tr != null) "Opponent" else "AI", state.aiFantasy, if (!state.humanFirst) "acts first" else "")
             BoardView(
                 rows = state.aiRows, cardW = aiW, gap = gap, labelW = labelW, fourColor = fourColor,
                 hidden = state.aiHidden, highlight = state.aiNew,
@@ -108,7 +125,9 @@ fun GameScreen(
             )
             Spacer(Modifier.weight(1f))
 
-            if (state.showdown != null) {
+            if (tr != null && tr.stage == TrainStage.ANSWER) {
+                AnswerPanel(tr, training.next)
+            } else if (state.showdown != null) {
                 ShowdownPanel(state, onNextHand)
             } else {
                 StatusLine(state)
@@ -124,7 +143,7 @@ fun GameScreen(
 }
 
 @Composable
-private fun Header(state: UiState, onOpenSettings: () -> Unit) {
+private fun Header(state: UiState, onOpenSettings: () -> Unit, onTraining: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Hand ${state.handNumber}", color = Palette.Muted, fontSize = 13.sp)
@@ -143,7 +162,142 @@ private fun Header(state: UiState, onOpenSettings: () -> Unit) {
                 Text("%.1f pts".format(state.sessionLoss), color = Palette.Cream, fontSize = 14.sp)
             }
         }
+        TextButton(
+            onClick = onTraining,
+            enabled = state.phase == Phase.HUMAN || state.phase == Phase.SHOWDOWN,
+        ) { Text("Training") }
         TextButton(onClick = onOpenSettings) { Text("Settings") }
+    }
+}
+
+class TrainingActions(
+    val open: () -> Unit = {},
+    val start: (Int) -> Unit = {},
+    val next: () -> Unit = {},
+    val close: () -> Unit = {},
+)
+
+@Composable
+private fun TrainingHeader(t: TrainingUi, onClose: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Training · street ${t.street}", color = Palette.Muted, fontSize = 13.sp)
+            Text(
+                "Puzzle ${t.index + 1} of ${t.total}", color = Palette.Cream,
+                fontSize = 22.sp, fontWeight = FontWeight.Bold,
+            )
+        }
+        Column(horizontalAlignment = Alignment.End, modifier = Modifier.padding(end = 4.dp)) {
+            Text("Solved", color = Palette.Muted, fontSize = 11.sp)
+            Text("${t.solved}", color = Palette.Cream, fontSize = 14.sp)
+        }
+        TextButton(onClick = onClose) { Text("Exit") }
+    }
+}
+
+/** Setup, preparation progress and final summary of a training set. */
+@Composable
+private fun TrainingPanel(t: TrainingUi, actions: TrainingActions) {
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        when (t.stage) {
+            TrainStage.SETUP -> {
+                Text("Find the best move", color = Palette.Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Each puzzle is a position from a hand in which both sides have played the " +
+                        "engine's best move so far. Place your cards the way the engine would.",
+                    color = Palette.Muted, fontSize = 14.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Every puzzle is analysed in depth before the set starts, and positions without " +
+                        "a clear answer are thrown away, so preparing a set takes a few minutes.",
+                    color = Palette.Muted, fontSize = 14.sp,
+                )
+                Spacer(Modifier.height(20.dp))
+                Text("How many puzzles?", color = Palette.Cream, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    for (n in listOf(5, 10, 20)) Button(onClick = { actions.start(n) }) { Text("$n") }
+                }
+                Spacer(Modifier.height(20.dp))
+                OutlinedButton(onClick = actions.close) { Text("Back to the match") }
+            }
+            TrainStage.LOADING -> {
+                Text("Preparing puzzles", color = Palette.Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text("${t.ready} of ${t.total} ready", color = Palette.Muted, fontSize = 16.sp)
+                Spacer(Modifier.height(14.dp))
+                LinearProgressIndicator(
+                    progress = { t.ready.toFloat() / t.total },
+                    modifier = Modifier.fillMaxWidth().height(8.dp),
+                    color = Palette.Gold, trackColor = Palette.FeltDark,
+                )
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Keep the app open. Each position is played out thousands of times.",
+                    color = Palette.Muted, fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(20.dp))
+                OutlinedButton(onClick = actions.close) { Text("Cancel") }
+            }
+            TrainStage.SUMMARY -> {
+                Text("Set complete", color = Palette.Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "${t.solved} of ${t.total} solved",
+                    color = if (t.solved * 2 >= t.total) Palette.Win else Palette.Lose,
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    "Given up in total: %.1f pts (%.2f per puzzle)".format(t.lossSum, t.lossSum / t.total),
+                    color = Palette.Muted, fontSize = 14.sp,
+                )
+                Spacer(Modifier.height(20.dp))
+                Text("Another set?", color = Palette.Cream, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    for (n in listOf(5, 10, 20)) Button(onClick = { actions.start(n) }) { Text("$n") }
+                }
+                Spacer(Modifier.height(20.dp))
+                OutlinedButton(onClick = actions.close) { Text("Back to the match") }
+            }
+            else -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally), color = Palette.Gold)
+        }
+    }
+}
+
+@Composable
+private fun AnswerPanel(t: TrainingUi, onNext: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background(Palette.FeltDark, RoundedCornerShape(12.dp)).padding(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (t.correct) "Correct" else "Not the best move",
+                    color = if (t.correct) Palette.Win else Palette.Lose,
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                )
+                if (!t.correct) Text("Gave up %.1f pts".format(t.loss), color = Palette.Muted, fontSize = 13.sp)
+            }
+            Button(onClick = onNext) { Text(if (t.index + 1 >= t.total) "Finish" else "Next") }
+        }
+        Spacer(Modifier.height(6.dp))
+        for (l in t.lines) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    (if (l.accepted) "✓ " else "   ") + l.text + if (l.yours) "  (you)" else "",
+                    color = if (l.accepted) Palette.Win else if (l.yours) Palette.Lose else Palette.Muted,
+                    fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "%+.1f".format(l.value), color = Palette.Cream, fontSize = 13.sp,
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+        }
     }
 }
 
@@ -336,8 +490,10 @@ private fun Controls(
             TextButton(onClick = { onSort(true) }) { Text("Suit") }
         }
         TextButton(onClick = onReset, enabled = human && state.placedCount > 0) { Text("Reset") }
-        TextButton(onClick = onHint, enabled = human && !state.hintBusy) {
-            Text(if (state.hintBusy) "Thinking…" else "Hint")
+        if (state.training == null) {
+            TextButton(onClick = onHint, enabled = human && !state.hintBusy) {
+                Text(if (state.hintBusy) "Thinking…" else "Hint")
+            }
         }
         Spacer(Modifier.weight(1f))
         if (state.phase == Phase.AI || state.phase == Phase.REVIEW) {

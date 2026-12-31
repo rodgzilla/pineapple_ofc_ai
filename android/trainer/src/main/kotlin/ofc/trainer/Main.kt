@@ -19,6 +19,7 @@ fun main(args: Array<String>) {
         "match" -> match(opts)
         "bench" -> bench(opts)
         "show" -> show(opts)
+        "puzzles" -> puzzles(opts)
         else -> println("usage: gen|match|bench --key value ...")
     }
 }
@@ -324,4 +325,26 @@ fun show(o: Map<String, String>) {
         println("result for P0: ${Scoring.score(f[0], f[1])}  fouls ${f[0].foul}/${f[1].foul}  royalties ${f[0].royalties}/${f[1].royalties}  fantasy ${f[0].fantasy}/${f[1].fantasy}")
     }
     searcher.shutdown()
+}
+
+
+/** Generates training puzzles and prints them with timing, to tune the generator. */
+fun puzzles(o: Map<String, String>) {
+    val net = loadNet(o["net"])!!
+    val gen = PuzzleGenerator(net, loadTables(o["tables"]), (o["threads"] ?: "4").toInt(), (o["seed"] ?: "1").toLong())
+    o["deepSeeds"]?.let { gen.deepSeeds = it.toInt() }
+    o["lineSeeds"]?.let { gen.lineSeeds = it.toInt() }
+    val t0 = System.currentTimeMillis()
+    repeat((o["count"] ?: "5").toInt()) { i ->
+        val p = gen.next()!!
+        println("---- puzzle ${i + 1} (street ${p.street}, ${(System.currentTimeMillis() - t0) / 1000}s elapsed)")
+        println("hero ${p.hero}   opp ${p.opponent}")
+        println("dealt ${p.dealt.joinToString(" ") { Cards.str(it) }}   accepted ${p.accepted.size}  gap %.2f".format(p.gap))
+        for (j in 0 until minOf(4, p.actions.size)) {
+            val a = p.actions[j]
+            val d = p.dealt.indices.joinToString(" ") { c -> Cards.str(p.dealt[c]) + ">" + "TMBx"[Actions.dest(a, c)] }
+            println("   %-22s %+.2f  (%d rollouts)".format(d, p.values[j], p.rollouts[j]))
+        }
+    }
+    gen.shutdown()
 }

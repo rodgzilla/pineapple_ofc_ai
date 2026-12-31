@@ -22,6 +22,11 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
         val values: FloatArray,
         /** Rollouts behind each value (0 = network estimate only). */
         val rollouts: IntArray,
+        /**
+         * Standard error of each action's deficit to the best one, measured on
+         * the deals both were played on (0 for the best, NaN if not rolled out).
+         */
+        val deficitSe: FloatArray = FloatArray(actions.size) { Float.NaN },
     ) {
         val best get() = actions[0]
         fun valueOf(action: Int): Float = values[actions.indexOf(action)]
@@ -219,10 +224,25 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
             compareBy<Int> { if (it in aliveSet) 0 else if (it in candSet) 1 else 2 }
                 .thenByDescending { value[it] }
         )
+        val se = FloatArray(nActs) { Float.NaN }
+        val lead = cand.indexOf(order[0])
+        if (lead >= 0) {
+            for (ci in 0 until nc) {
+                if (ci == lead) { se[cand[ci]] = 0f; continue }
+                val n = minOf(ran[ci], ran[lead])
+                if (n < 2) continue
+                var sum = 0.0; var sq = 0.0
+                val a = results[lead]; val b = results[ci]
+                for (i in 0 until n) { val d = (a[i] - b[i]).toDouble(); sum += d; sq += d * d }
+                val m = sum / n
+                se[cand[ci]] = Math.sqrt(maxOf(sq / n - m * m, 0.0) / n).toFloat()
+            }
+        }
         return Result(
             IntArray(nActs) { acts[order[it]] },
             FloatArray(nActs) { value[order[it]] },
             IntArray(nActs) { count[order[it]] },
+            FloatArray(nActs) { se[order[it]] },
         )
     }
 

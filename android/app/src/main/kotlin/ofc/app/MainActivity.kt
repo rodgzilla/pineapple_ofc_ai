@@ -28,6 +28,7 @@ class MainActivity : ComponentActivity() {
                     onNextHand = vm::nextHand,
                     onNewMatch = vm::newMatch,
                     onSettings = vm::updateSettings,
+                    training = TrainingActions(vm::openTraining, vm::startTraining, vm::nextPuzzle, vm::closeTraining),
                 )
             }
         }

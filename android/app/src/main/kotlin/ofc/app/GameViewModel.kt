@@ -14,6 +14,8 @@ import ofc.engine.Board
 import ofc.engine.Cards
 import ofc.engine.Game
 import ofc.engine.Net
+import ofc.engine.Puzzle
+import ofc.engine.PuzzleGenerator
 import ofc.engine.RowTables
 import ofc.engine.Rules
 import ofc.engine.Searcher
@@ -35,6 +37,26 @@ data class Feedback(
     val agrees: Boolean,
     /** The engine's preferred move in words, when it differs. */
     val better: String,
+)
+
+enum class TrainStage { SETUP, LOADING, PUZZLE, ANSWER, SUMMARY, CLOSING }
+
+/** One line of the solution shown after answering a puzzle. */
+data class MoveLine(val text: String, val value: Float, val accepted: Boolean, val yours: Boolean)
+
+data class TrainingUi(
+    val stage: TrainStage = TrainStage.SETUP,
+    val total: Int = 10,
+    /** Puzzles prepared so far (while loading). */
+    val ready: Int = 0,
+    /** Index of the puzzle on screen. */
+    val index: Int = 0,
+    val solved: Int = 0,
+    val lossSum: Float = 0f,
+    val street: Int = 1,
+    val correct: Boolean = false,
+    val loss: Float = 0f,
+    val lines: List<MoveLine> = emptyList(),
 )
 
 data class UiState(
@@ -63,6 +85,8 @@ data class UiState(
     val sessionLoss: Float = 0f,
     val hintBusy: Boolean = false,
     val settings: Settings = Settings(),
+    /** Non-null while the puzzle training mode is open. */
+    val training: TrainingUi? = null,
 ) {
     val placedCount get() = dests.count { it >= 0 }
     val needed get() = when (dealt.size) { 5 -> 5; 3 -> 2; else -> dealt.size - 1 }
@@ -81,6 +105,12 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
 
     private lateinit var game: Game
     private lateinit var searcher: Searcher
+    private lateinit var net: Net
+    private lateinit var tables: RowTables
+    private var threads = 2
+    private var generator: PuzzleGenerator? = null
+    @Volatile
+    private var puzzles: List<Puzzle> = emptyList()
 
     private val _state = MutableStateFlow(UiState(settings = loadSettings()))
     val state: StateFlow<UiState> = _state
@@ -91,10 +121,10 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch(engine) {
             val assets = getApplication<Application>().assets
-            val net = assets.open("net.bin").use { Net.load(it) }
-            val tables = assets.open("tables.bin").use { RowTables.load(it) }
+            net = assets.open("net.bin").use { Net.load(it) }
+            tables = assets.open("tables.bin").use { RowTables.load(it) }
             Rules.fantasyValue = assets.open("fantasy_value.txt").use { it.readBytes().decodeToString().trim().toFloat() }
-            val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 8)
+            threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 8)
             searcher = Searcher(net, tables, threads)
             game = Game(net, tables, System.nanoTime())
             game.restore(
@@ -106,6 +136,7 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        generator?.let { it.cancelled = true; it.shutdown() }
         if (::searcher.isInitialized) searcher.shutdown()
         engine.close()
     }
@@ -152,6 +183,7 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
     fun confirm() {
         val s = _state.value
         if (!s.canConfirm) return
+        if (s.training != null) { answerPuzzle(s); return }
         val cards = s.dealt
         val dests = s.dests.map { if (it < 0) Actions.DISCARD else it }
         val coach = s.settings.coach
@@ -173,7 +205,7 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
 
     fun hint() {
         val s = _state.value
-        if (s.phase != Phase.HUMAN || s.hintBusy) return
+        if (s.phase != Phase.HUMAN || s.hintBusy || s.training != null) return
         val cards = s.dealt
         _state.update { it.copy(hintBusy = true) }
         viewModelScope.launch(engine) {
@@ -215,6 +247,94 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
             .putBoolean("coach", settings.coach)
             .putBoolean("fourColor", settings.fourColor)
             .apply()
+    }
+
+    // ---- puzzle training ----
+
+    /** Opens the training setup. Only while the match is idle (your turn or showdown). */
+    fun openTraining() = _state.update { s ->
+        if (s.training != null || (s.phase != Phase.HUMAN && s.phase != Phase.SHOWDOWN)) s
+        else s.copy(training = TrainingUi())
+    }
+
+    /** Prepares [count] puzzles up front, then shows the first. */
+    fun startTraining(count: Int) {
+        val t = _state.value.training ?: return
+        if (t.stage != TrainStage.SETUP && t.stage != TrainStage.SUMMARY) return
+        _state.update { it.copy(training = TrainingUi(TrainStage.LOADING, total = count)) }
+        viewModelScope.launch(engine) {
+            val gen = generator ?: PuzzleGenerator(net, tables, threads, System.nanoTime()).also { generator = it }
+            gen.cancelled = false
+            val list = ArrayList<Puzzle>()
+            while (list.size < count) {
+                list.add(gen.next() ?: break)
+                _state.update { s -> s.copy(training = s.training?.copy(ready = list.size)) }
+            }
+            if (gen.cancelled || list.size < count) return@launch
+            puzzles = list
+            showPuzzle(0, TrainingUi(TrainStage.PUZZLE, total = count))
+        }
+    }
+
+    fun nextPuzzle() {
+        val t = _state.value.training ?: return
+        if (t.stage != TrainStage.ANSWER) return
+        if (t.index + 1 >= t.total) _state.update { it.copy(training = t.copy(stage = TrainStage.SUMMARY)) }
+        else showPuzzle(t.index + 1, t)
+    }
+
+    /** Leaves training (cancelling any preparation) and returns to the match. */
+    fun closeTraining() {
+        if (_state.value.training == null) return
+        generator?.cancelled = true
+        _state.update { it.copy(training = it.training?.copy(stage = TrainStage.CLOSING)) }
+        viewModelScope.launch(engine) {
+            _state.update { it.copy(training = null) }
+            publish()
+        }
+    }
+
+    private fun showPuzzle(i: Int, t: TrainingUi) {
+        val p = puzzles[i]
+        _state.update { s ->
+            s.copy(
+                phase = Phase.HUMAN,
+                humanRows = rows(p.hero), aiRows = rows(p.opponent),
+                aiHidden = false, humanFantasy = false, aiFantasy = false,
+                humanFirst = p.heroFirst, street = p.street,
+                dealt = p.dealt.toList(), dests = List(p.dealt.size) { -1 }, selected = 0,
+                aiNew = emptySet(), showdown = null, feedback = null, hintBusy = false,
+                training = t.copy(stage = TrainStage.PUZZLE, index = i, street = p.street, lines = emptyList()),
+            )
+        }
+    }
+
+    private fun answerPuzzle(s: UiState) {
+        val t = s.training ?: return
+        if (t.stage != TrainStage.PUZZLE) return
+        val p = puzzles[t.index]
+        val chosen = Actions.of(IntArray(p.dealt.size) { if (s.dests[it] < 0) Actions.DISCARD else s.dests[it] })
+        val correct = chosen in p.accepted
+        val loss = p.lossOf(chosen)
+        val shown = (0 until minOf(3, p.actions.size)).toMutableList()
+        val mine = p.actions.indexOf(chosen)
+        if (mine >= 0 && mine !in shown) shown.add(mine)
+        val lines = shown.map { i ->
+            val a = p.actions[i]
+            MoveLine(
+                describe(p.dealt, IntArray(p.dealt.size) { Actions.dest(a, it) }),
+                p.values[i], a in p.accepted, a == chosen,
+            )
+        }
+        _state.update {
+            it.copy(
+                phase = Phase.REVIEW, selected = -1,
+                training = t.copy(
+                    stage = TrainStage.ANSWER, correct = correct, loss = loss, lines = lines,
+                    solved = t.solved + if (correct) 1 else 0, lossSum = t.lossSum + loss,
+                ),
+            )
+        }
     }
 
     // ---- engine thread ----

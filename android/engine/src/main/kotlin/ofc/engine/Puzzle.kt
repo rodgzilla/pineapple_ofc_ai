@@ -1,0 +1,126 @@
+package ofc.engine
+
+/** A position to solve: find the best placement of [dealt]. */
+class Puzzle(
+    /** The solver's board and the opponent's, as the solver sees them. */
+    val hero: Board,
+    val opponent: Board,
+    val heroDiscards: IntArray,
+    val dealt: IntArray,
+    val street: Int,
+    val heroFirst: Boolean,
+    /** Every legal move, best first, with its expected value in points. */
+    val actions: IntArray,
+    val values: FloatArray,
+    val rollouts: IntArray,
+    /** Moves that count as correct: the best one and any that are indistinguishable from it. */
+    val accepted: Set<Int>,
+    /** Points lost by the best move that is not accepted. */
+    val gap: Float,
+) {
+    val best get() = actions[0]
+    fun lossOf(action: Int): Float {
+        if (action in accepted) return 0f
+        val i = actions.indexOf(action)
+        return (values[0] - values[i]).coerceAtLeast(0f)
+    }
+}
+
+/**
+ * Builds training puzzles. Both players reach the position by playing the
+ * search's choice on every earlier street; the position itself is then
+ * analysed far more deeply than in normal play. A puzzle is only kept when
+ * the answer is trustworthy: every other move is either statistically worse
+ * than the best one or so close to it that it is accepted as correct too.
+ */
+class PuzzleGenerator(private val net: Net, tables: RowTables, threads: Int, seed: Long) {
+    /** Search used to play the moves leading up to the puzzle. */
+    private val lineSearch = Searcher(net, tables, threads)
+    /** Search used to solve the puzzle: wide shortlist, slow to discard candidates. */
+    private val deepSearch = Searcher(net, tables, threads).apply {
+        maxCandidates = 12
+        priorMargin = 10f
+        eliminationZ = 4.0
+    }
+    private val rng = Rng(seed)
+    private val sim = Sim(net, seed xor 0x2545F491L)
+    private val deck = IntArray(52) { it }
+
+    var lineSeeds = 384
+    var deepSeeds = 6000
+    /** A move within this many points of the best counts as equally good. */
+    var equalMargin = 0.15f
+    /**
+     * A move must be at least this far behind to count as clearly worse. Smaller
+     * differences are within the engine's own modelling error, so positions that
+     * hinge on them are discarded rather than presented as having one right answer.
+     */
+    var clearMargin = 0.4f
+    /** How many standard errors a worse move must be behind to count as settled. */
+    var settledZ = 3.0f
+    /** Skip positions where the runner-up is this far behind: too obvious to be worth solving. */
+    var obviousGap = 3.0f
+
+    @Volatile
+    var cancelled = false
+
+    fun shutdown() { lineSearch.shutdown(); deepSearch.shutdown() }
+
+    /** Tries random hands until a trustworthy puzzle is found (or [cancelled]); null only if cancelled. */
+    fun next(): Puzzle? {
+        while (!cancelled) attempt()?.let { return it }
+        return null
+    }
+
+    private fun attempt(): Puzzle? {
+        rng.shuffle(deck)
+        val hero = 0
+        val first = rng.nextInt(2)
+        // later streets come up a little less often: they have fewer real decisions
+        val street = intArrayOf(1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5)[rng.nextInt(12)]
+        sim.reset()
+        var pos = 0
+        for (s in 1..5) {
+            val k = if (s == 1) 5 else 3
+            for (t in 0..1) {
+                val p = if (t == 0) first else 1 - first
+                if (cancelled) return null
+                if (p == hero && s == street) return solve(pos, k, s, first == hero)
+                val a = lineSearch.search(sim, p, deck, pos, k, 20_000, lineSeeds).best
+                sim.apply(p, a, deck, pos, k)
+                pos += k
+            }
+        }
+        return null
+    }
+
+    private fun solve(pos: Int, k: Int, street: Int, heroFirst: Boolean): Puzzle? {
+        val res = deepSearch.search(sim, 0, deck, pos, k, 120_000, deepSeeds)
+        val n = res.actions.size
+        if (n < 2) return null
+        val accepted = HashSet<Int>()
+        accepted.add(res.best)
+        var gap = Float.MAX_VALUE
+        for (i in 1 until n) {
+            val loss = res.values[0] - res.values[i]
+            if (res.rollouts[i] == 0) {
+                // Never rolled out: the network put it far behind every shortlisted move.
+                if (loss < clearMargin) return null
+                gap = minOf(gap, loss)
+                continue
+            }
+            val se = res.deficitSe[i]
+            when {
+                loss < equalMargin && res.rollouts[i] == res.rollouts[0] -> accepted.add(res.actions[i])
+                loss >= clearMargin && loss > settledZ * se -> gap = minOf(gap, loss)
+                else -> return null // cannot tell whether this move is worse: not a fair puzzle
+            }
+        }
+        if (gap == Float.MAX_VALUE || gap > obviousGap) return null
+        return Puzzle(
+            sim.boards[0].copy(), sim.boards[1].copy(), sim.disc[0].copyOf(sim.nDisc[0]),
+            IntArray(k) { deck[pos + it] }, street, heroFirst,
+            res.actions, res.values, res.rollouts, accepted, gap,
+        )
+    }
+}

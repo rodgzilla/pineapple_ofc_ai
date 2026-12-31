@@ -72,4 +72,29 @@ class ScreenshotTest {
         ),
         handLoss = 1.2f, sessionLoss = 4.6f,
     ))
+
+    @Test fun trainingSetup() = shot("train_setup", mid.copy(training = TrainingUi()))
+
+    @Test fun trainingLoading() = shot("train_loading", mid.copy(training = TrainingUi(TrainStage.LOADING, total = 10, ready = 4)))
+
+    @Test fun trainingPuzzle() = shot("train_puzzle", mid.copy(
+        feedback = null, aiNew = emptySet(),
+        training = TrainingUi(TrainStage.PUZZLE, total = 10, index = 3, solved = 2, street = 3),
+    ))
+
+    @Test fun trainingAnswer() = shot("train_answer", mid.copy(
+        phase = Phase.REVIEW, feedback = null, aiNew = emptySet(), dests = listOf(0, 2, -1), selected = -1,
+        training = TrainingUi(
+            TrainStage.ANSWER, total = 10, index = 3, solved = 2, street = 3, correct = false, loss = 1.2f,
+            lines = listOf(
+                MoveLine("Q♥ top, 5♦ middle, discard 2♣", 4.4f, true, false),
+                MoveLine("Q♥ top, 2♣ bottom, discard 5♦", 3.2f, false, true),
+                MoveLine("2♣ bottom, 5♦ middle, discard Q♥", 1.1f, false, false),
+            ),
+        ),
+    ))
+
+    @Test fun trainingSummary() = shot("train_summary", mid.copy(
+        training = TrainingUi(TrainStage.SUMMARY, total = 10, solved = 7, lossSum = 3.4f),
+    ))
 }

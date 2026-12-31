@@ -46,6 +46,19 @@ computer opponent. Everything runs on the phone: there is no server.
 The AI only ever uses information it could legitimately see: never your
 discards, never your face-down fantasyland hand.
 
+### Training mode (puzzles)
+
+"Training" in the app prepares a set of 5, 10 or 20 find-the-best-move
+puzzles before showing the first one. Each position comes from a hand in
+which both sides played the search's choice on every earlier street. The
+position is then analysed much more deeply than in normal play (up to 6000
+full-hand rollouts per candidate, wider shortlist, stricter elimination).
+A position is kept only if every alternative is either clearly worse than
+the best move (at least 0.4 points and three standard errors behind) or
+within 0.15 points of it, in which case it also counts as correct. Positions
+that are ambiguous, or where the best move is obvious (runner-up more than
+3 points behind), are discarded. `trainer puzzles` prints sample puzzles.
+
 ### Measured strength
 
 All matches are duplicate (every deal played twice with seats swapped).
