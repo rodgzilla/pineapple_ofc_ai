@@ -28,6 +28,7 @@ fun loadNet(path: String?): Net? =
 fun loadTables(path: String?): RowTables =
     if (path == null || path == "none") RowTables.synthetic() else FileInputStream(path).use { RowTables.load(it) }
 
+val STREET_TEMP = floatArrayOf(0f, 6f, 3f, 1.5f, 1f, 1f)
 const val SLOTS = 32
 const val REC = SLOTS * 2 + 4
 
@@ -38,6 +39,7 @@ fun gen(o: Map<String, String>) {
     val hands = o["hands"]!!.toInt()
     val temp = (o["temp"] ?: "0.3").toFloat()
     val flProb = (o["flprob"] ?: "0.12").toFloat()
+    val epsilon = (o["epsilon"] ?: "0.05").toFloat()
     val threads = (o["threads"] ?: "4").toInt()
     val seed = (o["seed"] ?: "1").toLong()
     val out = o["out"]?.let { FileOutputStream(it).channel }
@@ -52,7 +54,13 @@ fun gen(o: Map<String, String>) {
             val agent = Agent { real, p, cards, off, k ->
                 // same Sim, same net: act directly on the live state
                 real.evaluate(p, cards, off, k)
-                pickSoftmax(real, rng, temp, net == null)
+                // Explore widely on the early streets (so unusual lines get visited and
+                // valued) but play the later streets nearly greedily (so the labels
+                // reflect sensible continuations).
+                val n = real.boards[p].count()
+                val street = if (n == 0) 1 else (n - 5) / 2 + 2
+                if (street <= 3 && rng.nextFloat() < epsilon) real.acts[rng.nextInt(real.nActs)]
+                else pickSoftmax(real, rng, temp * STREET_TEMP[street], net == null)
             }
             val agents = arrayOf(agent, agent)
             val deck = IntArray(52) { it }
@@ -195,6 +203,7 @@ fun match(o: Map<String, String>) {
     val counter = AtomicInteger(0)
     val sums = DoubleArray(outer); val sqs = DoubleArray(outer); val ns = IntArray(outer)
     val foulA = IntArray(outer); val foulB = IntArray(outer)
+    val flA = IntArray(outer); val royA = IntArray(outer)
 
     fun agent(mode: String, net: Net?, t: Int): Agent {
         if (mode == "net") return NetAgent(net, 0f, 17L + t)
@@ -225,6 +234,7 @@ fun match(o: Map<String, String>) {
                 val r1 = sim.result0()
                 if (sim.finals()[0].foul) foulA[t]++
                 if (sim.finals()[1].foul) foulB[t]++
+                if (!fl0) { if (sim.finals()[0].fantasy) flA[t]++; royA[t] += sim.finals()[0].royalties }
                 HandRunner.play(sim, deck, first, fl0, fl1, solver, arrayOf(b, a))
                 val r2 = -sim.result0()
                 if (sim.finals()[1].foul) foulA[t]++
@@ -238,7 +248,8 @@ fun match(o: Map<String, String>) {
     ts.forEach { it.join() }
     report(sums, sqs, ns, t0)
     val n = ns.sum()
-    println("foul rate A %.3f  B %.3f".format(foulA.sum() / (2.0 * n), foulB.sum() / (2.0 * n)))
+    println("foul rate A %.3f  B %.3f   A (seat 0, not in FL): fantasy %.3f royalties %.2f".format(
+        foulA.sum() / (2.0 * n), foulB.sum() / (2.0 * n), flA.sum() / (n * (1.0 - flProb)), royA.sum() / (n * (1.0 - flProb))))
 }
 
 fun report(sums: DoubleArray, sqs: DoubleArray, ns: IntArray, t0: Long) {
@@ -249,6 +260,29 @@ fun report(sums: DoubleArray, sqs: DoubleArray, ns: IntArray, t0: Long) {
 }
 
 fun bench(o: Map<String, String>) {
+    loadNet(o["net"])?.let { net ->
+        val sim = Sim(net, 1)
+        val rng = Rng(9)
+        val deck = IntArray(52) { it }
+        for (rep in 0 until 5) {
+            val t0 = System.nanoTime()
+            var evals = 0L
+            for (i in 0 until 3000) {
+                rng.shuffle(deck)
+                sim.reset()
+                var pos = 0
+                for (street in 1..5) for (p in 0..1) {
+                    val k = if (street == 1) 5 else 3
+                    sim.chooseAndApply(p, deck, pos, k, 0f)
+                    evals += sim.nActs
+                    pos += k
+                }
+            }
+            val dt = System.nanoTime() - t0
+            println("net: %.2f us/eval, %.2f ms/hand".format(dt / 1e3 / evals, dt / 1e6 / 3000))
+        }
+        return
+    }
     val tables = loadTables(o["tables"])
     val solver = FlSolver(tables)
     val rng = Rng(5)

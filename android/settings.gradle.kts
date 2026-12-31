@@ -10,7 +10,7 @@ pluginManagement {
         maven { url = uri("https://repo1.maven.org/maven2") }
         mavenCentral()
         gradlePluginPortal()
-        maven { url = uri("https://maven.google.com") }
+        google()
     }
 }
 dependencyResolutionManagement {
@@ -18,7 +18,7 @@ dependencyResolutionManagement {
         maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
         maven { url = uri("https://repo1.maven.org/maven2") }
         mavenCentral()
-        maven { url = uri("https://maven.google.com") }
+        google()
     }
 }
 rootProject.name = "pineapple-ofc"

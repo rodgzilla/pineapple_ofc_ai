@@ -44,12 +44,29 @@ class Net(
     /** Value of the position `acc + feats[0 until nFeats]`, in points. */
     fun eval(acc: FloatArray, feats: IntArray, nFeats: Int, s: Scratch): Float {
         val x1 = s.x1
-        System.arraycopy(acc, 0, x1, 0, h1)
-        for (k in 0 until nFeats) {
-            val o = feats[k] * h1
-            for (i in 0 until h1) x1[i] += w1[o + i]
+        val w1 = w1
+        val h1 = h1
+        // First layer: one fused pass for the common move sizes (3 or 5 cards).
+        when (nFeats) {
+            3 -> {
+                val o0 = feats[0] * h1; val o1 = feats[1] * h1; val o2 = feats[2] * h1
+                for (i in 0 until h1) x1[i] = acc[i] + w1[o0 + i] + w1[o1 + i] + w1[o2 + i]
+            }
+            5 -> {
+                val o0 = feats[0] * h1; val o1 = feats[1] * h1; val o2 = feats[2] * h1
+                val o3 = feats[3] * h1; val o4 = feats[4] * h1
+                for (i in 0 until h1) x1[i] = acc[i] + w1[o0 + i] + w1[o1 + i] + w1[o2 + i] + w1[o3 + i] + w1[o4 + i]
+            }
+            else -> {
+                System.arraycopy(acc, 0, x1, 0, h1)
+                for (k in 0 until nFeats) {
+                    val o = feats[k] * h1
+                    for (i in 0 until h1) x1[i] += w1[o + i]
+                }
+            }
         }
-        // Collect the active units first (branch-free), then accumulate only those.
+        // Collect the active units (branch-free), then accumulate them four at a
+        // time: short dependency chains run well even without SIMD.
         val idx = s.idx
         var na = 0
         for (i in 0 until h1) {
@@ -57,19 +74,34 @@ class Net(
             na += if (x1[i] > 0f) 1 else 0
         }
         val x2 = s.x2
+        val w2 = w2
+        val h2 = h2
         System.arraycopy(b2, 0, x2, 0, h2)
-        for (a in 0 until na) {
+        var a = 0
+        while (a + 4 <= na) {
+            val i0 = idx[a]; val i1 = idx[a + 1]; val i2 = idx[a + 2]; val i3 = idx[a + 3]
+            val v0 = x1[i0]; val v1 = x1[i1]; val v2 = x1[i2]; val v3 = x1[i3]
+            val o0 = i0 * h2; val o1 = i1 * h2; val o2 = i2 * h2; val o3 = i3 * h2
+            for (j in 0 until h2) {
+                x2[j] += (v0 * w2[o0 + j] + v1 * w2[o1 + j]) + (v2 * w2[o2 + j] + v3 * w2[o3 + j])
+            }
+            a += 4
+        }
+        while (a < na) {
             val i = idx[a]
             val x = x1[i]
             val o = i * h2
             for (j in 0 until h2) x2[j] += x * w2[o + j]
+            a++
         }
         val x3 = s.x3
         System.arraycopy(b3, 0, x3, 0, h3)
         for (i in 0 until h2) {
-            val x = if (x2[i] > 0f) x2[i] else 0f
-            val o = i * h3
-            for (j in 0 until h3) x3[j] += x * w3[o + j]
+            val x = x2[i]
+            if (x > 0f) {
+                val o = i * h3
+                for (j in 0 until h3) x3[j] += x * w3[o + j]
+            }
         }
         var out = b4
         for (i in 0 until h3) {
