@@ -77,7 +77,7 @@ fun GameScreen(
         }
         // Card size: as large as the width allows, shrunk if the screen is short.
         val gap = 4.dp
-        val labelW = 44.dp
+        val labelW = 56.dp
         val byWidth = (maxWidth - labelW - gap * 4) / 5
         val byHeight = (maxHeight - 214.dp) / 6.9f / 1.38f
         val cardW = minOf(byWidth, byHeight, 76.dp)
