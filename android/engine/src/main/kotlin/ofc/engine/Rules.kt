@@ -11,5 +11,5 @@ object Rules {
      */
     @JvmField
     @Volatile
-    var fantasyValue = 8.0f
+    var fantasyValue = 11.0f
 }

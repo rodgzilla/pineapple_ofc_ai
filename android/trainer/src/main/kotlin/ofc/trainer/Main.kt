@@ -18,6 +18,7 @@ fun main(args: Array<String>) {
         "gen" -> gen(opts)
         "match" -> match(opts)
         "bench" -> bench(opts)
+        "show" -> show(opts)
         else -> println("usage: gen|match|bench --key value ...")
     }
 }
@@ -301,4 +302,26 @@ fun bench(o: Map<String, String>) {
         }
         println("fl solve: %.2f ms  avg ev %.2f".format((System.nanoTime() - t0) / 200e6, sum / 200))
     }
+}
+
+
+/** Prints a few hands of the search player against itself, move by move. */
+fun show(o: Map<String, String>) {
+    val net = loadNet(o["net"])!!
+    val tables = loadTables(o["tables"])
+    val searcher = Searcher(net, tables, (o["threads"] ?: "4").toInt())
+    val agent = SearchAgent(searcher, 100000, (o["seeds"] ?: "128").toInt())
+    val sim = Sim(null, 1)
+    val rng = Rng((o["seed"] ?: "1").toLong())
+    val deck = IntArray(52) { it }
+    repeat((o["hands"] ?: "3").toInt()) {
+        rng.shuffle(deck)
+        println("---- new hand")
+        HandRunner.play(sim, deck, 0, false, false, FlSolver(tables), arrayOf(agent, agent)) { p ->
+            println("P$p: ${sim.boards[p]}")
+        }
+        val f = sim.finals()
+        println("result for P0: ${Scoring.score(f[0], f[1])}  fouls ${f[0].foul}/${f[1].foul}  royalties ${f[0].royalties}/${f[1].royalties}  fantasy ${f[0].fantasy}/${f[1].fantasy}")
+    }
+    searcher.shutdown()
 }
