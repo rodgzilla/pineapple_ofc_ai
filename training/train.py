@@ -53,10 +53,14 @@ def export(model, path):
 
 
 def load_exported(model, path):
+    """Loads an exported net. If the model is wider than the file, the extra
+    units start with zero outgoing weights, so the function is unchanged and
+    training can continue from where the smaller net left off."""
     raw = open(path, "rb").read()
     magic, nf, h1, h2, h3 = struct.unpack_from("<5i", raw)
     assert magic == MAGIC and nf == NF
-    assert (h1, h2, h3) == (model.b1.numel(), model.l2.out_features, model.l3.out_features)
+    m1, m2, m3 = model.b1.numel(), model.l2.out_features, model.l3.out_features
+    assert h1 <= m1 and h2 <= m2 and h3 <= m3
     a = np.frombuffer(raw, dtype="<f4", offset=20)
     pos = 0
 
@@ -68,13 +72,20 @@ def load_exported(model, path):
         return t
 
     with torch.no_grad():
-        model.emb.weight[:NF] = take(NF, h1)
-        model.b1.copy_(take(h1))
-        model.l2.weight.copy_(take(h1, h2).t())
-        model.l2.bias.copy_(take(h2))
-        model.l3.weight.copy_(take(h2, h3).t())
-        model.l3.bias.copy_(take(h3))
-        model.l4.weight.copy_(take(1, h3))
+        model.emb.weight[:NF, :h1] = take(NF, h1)
+        model.b1[:h1] = take(h1)
+        w2 = take(h1, h2).t()
+        model.l2.weight[:, h1:] = 0
+        model.l2.weight[:h2, :h1] = w2
+        if m2 > h2:
+            model.l2.weight[h2:, :h1] *= 0.5
+        model.l2.bias[:h2] = take(h2)
+        w3 = take(h2, h3).t()
+        model.l3.weight[:, h2:] = 0
+        model.l3.weight[:h3, :h2] = w3
+        model.l3.bias[:h3] = take(h3)
+        model.l4.weight[:, h3:] = 0
+        model.l4.weight[:, :h3] = take(1, h3)
         model.l4.bias.copy_(take(1))
 
 
