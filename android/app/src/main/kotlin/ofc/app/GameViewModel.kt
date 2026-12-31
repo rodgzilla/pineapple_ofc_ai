@@ -1,0 +1,336 @@
+package ofc.app
+
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import ofc.engine.Actions
+import ofc.engine.Board
+import ofc.engine.Cards
+import ofc.engine.Game
+import ofc.engine.Net
+import ofc.engine.RowTables
+import ofc.engine.Rules
+import ofc.engine.Searcher
+import ofc.engine.Showdown
+import java.util.concurrent.Executors
+
+enum class Phase { LOADING, HUMAN, REVIEW, AI, SHOWDOWN }
+
+data class Settings(
+    val thinkMs: Int = 2000,
+    val coach: Boolean = true,
+    val fourColor: Boolean = true,
+)
+
+/** Verdict on the human's last move. */
+data class Feedback(
+    /** Expected points given up versus the engine's choice (0 = same move). */
+    val loss: Float,
+    val agrees: Boolean,
+    /** The engine's preferred move in words, when it differs. */
+    val better: String,
+)
+
+data class UiState(
+    val phase: Phase = Phase.LOADING,
+    val handNumber: Int = 0,
+    val total: Int = 0,
+    val street: Int = 1,
+    val humanFirst: Boolean = true,
+    val humanRows: List<List<Int>> = EMPTY_ROWS,
+    val aiRows: List<List<Int>> = EMPTY_ROWS,
+    /** The AI is in fantasyland: its board stays face down until showdown. */
+    val aiHidden: Boolean = false,
+    val humanFantasy: Boolean = false,
+    val aiFantasy: Boolean = false,
+    /** Cards dealt to the human this turn, in display order. */
+    val dealt: List<Int> = emptyList(),
+    /** Where each dealt card is tentatively placed: row 0..2, or -1 while still in hand. */
+    val dests: List<Int> = emptyList(),
+    val selected: Int = -1,
+    /** Cards the AI placed on its last move. */
+    val aiNew: Set<Int> = emptySet(),
+    val showdown: Showdown? = null,
+    val feedback: Feedback? = null,
+    /** Expected points given up so far this hand / this session (coach mode). */
+    val handLoss: Float = 0f,
+    val sessionLoss: Float = 0f,
+    val hintBusy: Boolean = false,
+    val settings: Settings = Settings(),
+) {
+    val placedCount get() = dests.count { it >= 0 }
+    val needed get() = when (dealt.size) { 5 -> 5; 3 -> 2; else -> dealt.size - 1 }
+    val canConfirm get() = phase == Phase.HUMAN && dealt.isNotEmpty() && placedCount == needed
+
+    companion object {
+        val EMPTY_ROWS = listOf(emptyList<Int>(), emptyList(), emptyList())
+    }
+}
+
+class GameViewModel(app: Application) : AndroidViewModel(app) {
+    private val engine = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ofc-engine").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val prefs = app.getSharedPreferences("ofc", Context.MODE_PRIVATE)
+
+    private lateinit var game: Game
+    private lateinit var searcher: Searcher
+
+    private val _state = MutableStateFlow(UiState(settings = loadSettings()))
+    val state: StateFlow<UiState> = _state
+
+    private var handLoss = 0f
+    private var sessionLoss = 0f
+
+    init {
+        viewModelScope.launch(engine) {
+            val assets = getApplication<Application>().assets
+            val net = assets.open("net.bin").use { Net.load(it) }
+            val tables = assets.open("tables.bin").use { RowTables.load(it) }
+            Rules.fantasyValue = assets.open("fantasy_value.txt").use { it.readBytes().decodeToString().trim().toFloat() }
+            val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 8)
+            searcher = Searcher(net, tables, threads)
+            game = Game(net, tables, System.nanoTime())
+            game.restore(
+                prefs.getInt("hand", 0), prefs.getInt("total", 0),
+                prefs.getBoolean("flHuman", false), prefs.getBoolean("flAi", false),
+            )
+            startHand()
+        }
+    }
+
+    override fun onCleared() {
+        if (::searcher.isInitialized) searcher.shutdown()
+        engine.close()
+    }
+
+    // ---- UI events (main thread) ----
+
+    fun tapDealt(i: Int) = _state.update { s ->
+        if (s.phase != Phase.HUMAN || i !in s.dealt.indices) s
+        else if (s.dests[i] >= 0) s.copy(dests = s.dests.set(i, -1), selected = i)
+        else s.copy(selected = if (s.selected == i) -1 else i)
+    }
+
+    fun tapRow(row: Int) = _state.update { s ->
+        val i = s.selected
+        if (s.phase != Phase.HUMAN || i < 0 || s.dests[i] >= 0) return@update s
+        if (s.placedCount >= s.needed) return@update s
+        val used = s.humanRows[row].size + s.dests.count { it == row }
+        if (used >= Board.CAP[row]) return@update s
+        val dests = s.dests.set(i, row)
+        // move the selection to the next card still in hand
+        val next = if (dests.count { it >= 0 } >= s.needed) -1
+        else (1..s.dealt.size).map { (i + it) % s.dealt.size }.firstOrNull { dests[it] < 0 } ?: -1
+        s.copy(dests = dests, selected = next)
+    }
+
+    fun resetPlacement() = _state.update { s ->
+        if (s.phase != Phase.HUMAN) s
+        else s.copy(dests = List(s.dealt.size) { -1 }, selected = if (s.dealt.isEmpty()) -1 else 0)
+    }
+
+    /** Re-orders a fantasyland hand by rank or by suit. */
+    fun sortDealt(bySuit: Boolean) = _state.update { s ->
+        if (s.phase != Phase.HUMAN) return@update s
+        val order = s.dealt.indices.sortedWith(
+            if (bySuit) compareBy<Int> { Cards.suit(s.dealt[it]) }.thenByDescending { Cards.rank(s.dealt[it]) }
+            else compareByDescending<Int> { Cards.rank(s.dealt[it]) }.thenBy { Cards.suit(s.dealt[it]) }
+        )
+        s.copy(
+            dealt = order.map { s.dealt[it] }, dests = order.map { s.dests[it] },
+            selected = order.indexOf(s.selected),
+        )
+    }
+
+    fun confirm() {
+        val s = _state.value
+        if (!s.canConfirm) return
+        val cards = s.dealt
+        val dests = s.dests.map { if (it < 0) Actions.DISCARD else it }
+        val coach = s.settings.coach
+        _state.update { it.copy(phase = if (coach) Phase.REVIEW else Phase.AI, selected = -1) }
+        viewModelScope.launch(engine) {
+            // the engine keeps the cards in deal order; the UI may have re-sorted them
+            val engineDests = IntArray(cards.size) { i -> dests[cards.indexOf(game.dealt[i])] }
+            var fb: Feedback? = null
+            if (coach) {
+                fb = review(engineDests)
+                handLoss += fb.loss
+                sessionLoss += fb.loss
+            }
+            game.humanMove(engineDests)
+            publish(feedback = fb)
+            runAi()
+        }
+    }
+
+    fun hint() {
+        val s = _state.value
+        if (s.phase != Phase.HUMAN || s.hintBusy) return
+        val cards = s.dealt
+        _state.update { it.copy(hintBusy = true) }
+        viewModelScope.launch(engine) {
+            val best: IntArray = if (cards.size == Rules.FANTASY_CARDS) {
+                game.solveHumanFantasy().first
+            } else {
+                val a = game.analyzeHuman(searcher, _state.value.settings.thinkMs.toLong()).best
+                IntArray(cards.size) { Actions.dest(a, it) }
+            }
+            val engineCards = game.dealt
+            _state.update { st ->
+                if (st.phase != Phase.HUMAN || st.dealt != cards) st.copy(hintBusy = false)
+                else st.copy(
+                    hintBusy = false, selected = -1,
+                    dests = cards.map { c -> best[engineCards.indexOf(c)].let { d -> if (d == Actions.DISCARD) -1 else d } },
+                )
+            }
+        }
+    }
+
+    fun nextHand() {
+        if (_state.value.phase != Phase.SHOWDOWN) return
+        _state.update { it.copy(phase = Phase.AI) }
+        viewModelScope.launch(engine) { startHand() }
+    }
+
+    fun newMatch() {
+        viewModelScope.launch(engine) {
+            game.restore(0, 0, humanFantasy = false, aiFantasy = false)
+            sessionLoss = 0f
+            startHand()
+        }
+    }
+
+    fun updateSettings(settings: Settings) {
+        _state.update { it.copy(settings = settings) }
+        prefs.edit()
+            .putInt("thinkMs", settings.thinkMs)
+            .putBoolean("coach", settings.coach)
+            .putBoolean("fourColor", settings.fourColor)
+            .apply()
+    }
+
+    // ---- engine thread ----
+
+    private fun startHand() {
+        game.startHand()
+        handLoss = 0f
+        publish()
+        runAi()
+    }
+
+    private fun runAi() {
+        while (!game.handOver && game.toAct == Game.AI) {
+            publish(phase = Phase.AI, keepFeedback = true)
+            game.aiMove(searcher, _state.value.settings.thinkMs.toLong())
+        }
+        if (game.handOver) saveMatch()
+        publish(keepFeedback = true)
+    }
+
+    private fun review(dests: IntArray): Feedback {
+        val cards = game.dealt
+        if (cards.size == Rules.FANTASY_CARDS) {
+            val (best, bestValue) = game.solveHumanFantasy()
+            val value = game.fantasyValueOf(dests)
+            if (value.isNaN()) return Feedback(bestValue + 6f, false, describe(cards, best))
+            val loss = (bestValue - value).coerceAtLeast(0f)
+            return Feedback(loss, loss < 0.05f, describe(cards, best))
+        }
+        val chosen = Actions.of(dests)
+        val budget = _state.value.settings.thinkMs.toLong().coerceAtMost(3000)
+        val res = game.analyzeHuman(searcher, budget, chosen)
+        if (res.best == chosen) return Feedback(0f, true, "")
+        val loss = (res.values[0] - res.valueOf(chosen)).coerceAtLeast(0f)
+        val best = IntArray(cards.size) { Actions.dest(res.best, it) }
+        return Feedback(loss, false, describe(cards, best))
+    }
+
+    private fun describe(cards: IntArray, dests: IntArray): String {
+        val names = arrayOf("top", "middle", "bottom")
+        val parts = ArrayList<String>()
+        for (r in 0..2) {
+            val cs = cards.indices.filter { dests[it] == r }.map { cardLabel(cards[it]) }
+            if (cs.isNotEmpty()) parts.add("${cs.joinToString(" ")} ${names[r]}")
+        }
+        val d = cards.indices.filter { dests[it] == Actions.DISCARD }.map { cardLabel(cards[it]) }
+        if (d.isNotEmpty()) parts.add("discard ${d.joinToString(" ")}")
+        return parts.joinToString(", ")
+    }
+
+    private fun publish(phase: Phase? = null, feedback: Feedback? = null, keepFeedback: Boolean = false) {
+        val sd = game.showdown
+        val humanTurn = !game.handOver && game.toAct == Game.HUMAN
+        val ph = phase ?: when {
+            sd != null -> Phase.SHOWDOWN
+            humanTurn -> Phase.HUMAN
+            else -> Phase.AI
+        }
+        var dealt = if (humanTurn && ph == Phase.HUMAN) game.dealt.toList() else emptyList()
+        if (dealt.size == Rules.FANTASY_CARDS) {
+            dealt = dealt.sortedWith(compareByDescending<Int> { Cards.rank(it) }.thenBy { Cards.suit(it) })
+        }
+        val aiNew = HashSet<Int>()
+        val aiCards = game.lastAiCards
+        for (i in aiCards.indices) if (Actions.dest(game.lastAiAction, i) != Actions.DISCARD) aiNew.add(aiCards[i])
+        val hl = handLoss
+        val sl = sessionLoss
+        _state.update { s ->
+            s.copy(
+                phase = ph,
+                handNumber = game.handNumber,
+                total = game.total,
+                street = game.street,
+                humanFirst = game.first == Game.HUMAN,
+                humanRows = rows(game.sim.boards[Game.HUMAN]),
+                aiRows = rows(game.sim.boards[Game.AI]),
+                aiHidden = game.fantasy[Game.AI] && sd == null,
+                humanFantasy = game.fantasy[Game.HUMAN],
+                aiFantasy = game.fantasy[Game.AI],
+                dealt = dealt,
+                dests = List(dealt.size) { -1 },
+                selected = if (dealt.isEmpty()) -1 else 0,
+                aiNew = if (sd != null) emptySet() else aiNew,
+                showdown = sd,
+                feedback = feedback ?: if (keepFeedback) s.feedback else null,
+                handLoss = hl,
+                sessionLoss = sl,
+                hintBusy = false,
+            )
+        }
+    }
+
+    private fun rows(b: Board): List<List<Int>> = (0..2).map { b.row(it).toList() }
+
+    private fun saveMatch() {
+        val fl = game.nextHandFantasy
+        prefs.edit()
+            .putInt("hand", game.handNumber)
+            .putInt("total", game.total)
+            .putBoolean("flHuman", fl[Game.HUMAN])
+            .putBoolean("flAi", fl[Game.AI])
+            .apply()
+    }
+
+    private fun loadSettings() = Settings(
+        thinkMs = prefs.getInt("thinkMs", 2000),
+        coach = prefs.getBoolean("coach", true),
+        fourColor = prefs.getBoolean("fourColor", true),
+    )
+}
+
+private fun <T> List<T>.set(i: Int, v: T): List<T> = toMutableList().also { it[i] = v }
+
+private const val RANK_CHARS = "23456789TJQKA"
+private const val SUIT_CHARS = "♣♦♥♠"
+
+fun rankLabel(card: Int): String = RANK_CHARS[Cards.rank(card)].let { if (it == 'T') "10" else it.toString() }
+fun suitLabel(card: Int): String = SUIT_CHARS[Cards.suit(card)].toString()
+fun cardLabel(card: Int): String = rankLabel(card) + suitLabel(card)

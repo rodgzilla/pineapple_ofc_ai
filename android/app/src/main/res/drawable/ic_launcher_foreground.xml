@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Three stacked rows of cards (3 / 5 / 5), the open-face layout. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#F4F1E8" android:pathData="M39,32h8v12h-8z M50,32h8v12h-8z M61,32h8v12h-8z" />
+    <path android:fillColor="#F4F1E8" android:pathData="M28,48h8v12h-8z M39,48h8v12h-8z M50,48h8v12h-8z M61,48h8v12h-8z M72,48h8v12h-8z" />
+    <path android:fillColor="#E8B84A" android:pathData="M28,64h8v12h-8z M39,64h8v12h-8z M50,64h8v12h-8z M61,64h8v12h-8z M72,64h8v12h-8z" />
+</vector>

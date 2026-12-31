@@ -3,3 +3,8 @@ __pycache__/
 *.pyo
 .pytest_cache/
 node_modules/
+.gradle/
+build/
+local.properties
+*.apk
+.kotlin/

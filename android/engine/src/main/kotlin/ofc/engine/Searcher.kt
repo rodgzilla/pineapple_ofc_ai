@@ -1,0 +1,234 @@
+package ofc.engine
+
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Monte Carlo search on top of the value network.
+ *
+ * The network shortlists candidate moves. Each is then scored by playing the
+ * rest of the hand many times: unseen cards are dealt at random and both
+ * players follow the network. All candidates see the same deals (common
+ * random numbers), and candidates that fall significantly behind the leader
+ * are dropped so the budget concentrates on the close decisions.
+ */
+class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
+
+    class Result(
+        /** Legal actions, best first. */
+        val actions: IntArray,
+        /** Expected value in points for each action (rollout mean, or the network's estimate if not rolled out). */
+        val values: FloatArray,
+        /** Rollouts behind each value (0 = network estimate only). */
+        val rollouts: IntArray,
+    ) {
+        val best get() = actions[0]
+        fun valueOf(action: Int): Float = values[actions.indexOf(action)]
+    }
+
+    private class Worker(net: Net, tables: RowTables, seed: Long) {
+        val sim = Sim(net, seed)
+        val deck = IntArray(52)
+        val solver = FlSolver(tables)
+        val hand = IntArray(Rules.FANTASY_CARDS)
+    }
+
+    private class FlSample(val board: Board, val mask: Long)
+
+    private val pool = Executors.newFixedThreadPool(threads) { r ->
+        Thread(r, "ofc-search").apply { isDaemon = true }
+    }
+    private val workers = Array(threads) { Worker(net, tables, 1000L + it) }
+    private val view = Sim(net, 7)
+    private val seedCounter = AtomicLong(0x1234567)
+
+    var maxCandidates = 8
+    var priorMargin = 5f
+    var flSamples = 48
+    var eliminationZ = 3.0
+
+    fun shutdown() = pool.shutdown()
+
+    /**
+     * Chooses a move for player [p] in [root], who has been dealt
+     * `cards[off until off + k]`. Only information visible to [p] is used.
+     *
+     * @param timeMs thinking time budget
+     * @param maxSeeds cap on rollouts per candidate
+     * @param include an action to roll out even if the network dislikes it (for move feedback)
+     */
+    @Synchronized
+    fun search(
+        root: Sim, p: Int, cards: IntArray, off: Int, k: Int,
+        timeMs: Long, maxSeeds: Int = 4096, include: Int = -1,
+    ): Result {
+        val deadline = System.nanoTime() + timeMs * 1_000_000
+        val q = 1 - p
+        view.copyViewFrom(root, p)
+        view.evaluate(p, cards, off, k)
+        val nActs = view.nActs
+        val acts = view.acts.copyOf(nActs)
+        val prior = view.vals.copyOf(nActs)
+        val byPrior = (0 until nActs).sortedByDescending { prior[it] }
+
+        // What this player has not seen.
+        val seen = BooleanArray(52)
+        for (pl in 0..1) for (c in view.boards[pl].c) if (c >= 0) seen[c] = true
+        for (i in 0 until view.nDisc[p]) seen[view.disc[p][i]] = true
+        for (i in 0 until k) seen[cards[off + i]] = true
+        val unknown = (0 until 52).filter { !seen[it] }.toIntArray()
+
+        // Remaining turns after this move: (player, cards dealt).
+        val oppHidden = view.hidden[q]
+        val myCount = view.boards[p].count()
+        val street = if (myCount == 0) 1 else (myCount - 5) / 2 + 2
+        val turnP = ArrayList<Int>()
+        val turnK = ArrayList<Int>()
+        if (oppHidden) {
+            for (s in street + 1..5) { turnP.add(p); turnK.add(3) }
+        } else if (view.boards[q].count() == myCount) {
+            turnP.add(q); turnK.add(if (street == 1) 5 else 3)
+            for (s in street + 1..5) { turnP.add(p); turnK.add(3); turnP.add(q); turnK.add(3) }
+        } else {
+            for (s in street + 1..5) { turnP.add(q); turnK.add(3); turnP.add(p); turnK.add(3) }
+        }
+        val tp = turnP.toIntArray()
+        val tk = turnK.toIntArray()
+        val deterministic = tp.isEmpty() && !oppHidden
+
+        // Shortlist.
+        val cand = ArrayList<Int>()
+        for (i in byPrior) {
+            if (cand.size >= maxCandidates) break
+            if (prior[i] < prior[byPrior[0]] - priorMargin && cand.size >= 2) break
+            cand.add(i)
+        }
+        if (include >= 0) {
+            val idx = acts.indexOf(include)
+            if (idx >= 0 && idx !in cand) cand.add(idx)
+        }
+        val nc = cand.size
+        val seedCap = if (deterministic) 1 else maxSeeds
+        val seedBase = seedCounter.addAndGet(0x9E3779B97F4A7C15uL.toLong())
+
+        // Opponent in fantasyland: sample hands they might hold and how they would set them.
+        var samples: List<FlSample> = emptyList()
+        if (oppHidden) {
+            samples = pool.invokeAll((0 until threads).map { t ->
+                Callable {
+                    val w = workers[t]
+                    val out = ArrayList<FlSample>()
+                    val rng = Rng(seedBase xor (t + 1) * 0x5851F42D4C957F2DL)
+                    var i = t
+                    while (i < flSamples) {
+                        System.arraycopy(unknown, 0, w.deck, 0, unknown.size)
+                        rng.shuffle(w.deck, unknown.size)
+                        System.arraycopy(w.deck, 0, w.hand, 0, w.hand.size)
+                        val b = Board()
+                        w.solver.solve(w.hand, b)
+                        var m = 0L
+                        for (c in w.hand) m = m or (1L shl c)
+                        out.add(FlSample(b, m))
+                        i += threads
+                    }
+                    out
+                }
+            }).flatMap { it.get() }
+        }
+
+        val results = Array(nc) { FloatArray(seedCap) }
+        val alive = BooleanArray(nc) { true }
+        var nAlive = nc
+        val ran = IntArray(nc)
+        var done = 0
+        val sign = if (p == 0) 1f else -1f
+
+        while (done < seedCap && (nAlive > 1 || done == 0 || include >= 0)) {
+            if (done > 0 && System.nanoTime() >= deadline) break
+            val batch = minOf(seedCap - done, threads * 2)
+            val from = done
+            pool.invokeAll((0 until threads).map { t ->
+                Callable {
+                    val w = workers[t]
+                    val sim = w.sim
+                    var s = from + t
+                    while (s < from + batch) {
+                        val rng = Rng(seedBase + s)
+                        var n = 0
+                        var sample: FlSample? = null
+                        if (oppHidden) {
+                            sample = samples[s % samples.size]
+                            for (c in unknown) if ((sample.mask shr c) and 1L == 0L) w.deck[n++] = c
+                        } else {
+                            System.arraycopy(unknown, 0, w.deck, 0, unknown.size)
+                            n = unknown.size
+                        }
+                        rng.shuffle(w.deck, n)
+                        for (ci in 0 until nc) {
+                            if (!alive[ci]) continue
+                            sim.copyFrom(view)
+                            if (sample != null) sim.setFantasyBoard(q, sample.board)
+                            sim.apply(p, acts[cand[ci]], cards, off, k)
+                            var pos = 0
+                            for (i in tp.indices) {
+                                sim.chooseAndApply(tp[i], w.deck, pos, tk[i], 0f)
+                                pos += tk[i]
+                            }
+                            results[ci][s] = sign * sim.result0()
+                        }
+                        s += threads
+                    }
+                }
+            }).forEach { it.get() }
+            done += batch
+            for (ci in 0 until nc) if (alive[ci]) ran[ci] = done
+
+            // Drop candidates that are significantly worse than the leader on the same deals.
+            if (done >= 32 && nAlive > 1) {
+                var lead = -1
+                var leadMean = Double.NEGATIVE_INFINITY
+                for (ci in 0 until nc) if (alive[ci]) {
+                    val m = mean(results[ci], done)
+                    if (m > leadMean) { leadMean = m; lead = ci }
+                }
+                for (ci in 0 until nc) {
+                    if (!alive[ci] || ci == lead) continue
+                    if (include >= 0 && acts[cand[ci]] == include) continue
+                    var sum = 0.0; var sq = 0.0
+                    val a = results[lead]; val b = results[ci]
+                    for (s in 0 until done) { val d = (a[s] - b[s]).toDouble(); sum += d; sq += d * d }
+                    val m = sum / done
+                    val se = Math.sqrt(maxOf(sq / done - m * m, 1e-9) / done)
+                    if (m > eliminationZ * se) { alive[ci] = false; nAlive-- }
+                }
+            }
+        }
+
+        // Final ranking: survivors by rollout mean, then eliminated candidates, then the rest by prior.
+        val value = FloatArray(nActs) { prior[it] }
+        val count = IntArray(nActs)
+        for (ci in 0 until nc) {
+            value[cand[ci]] = mean(results[ci], ran[ci]).toFloat()
+            count[cand[ci]] = ran[ci]
+        }
+        val aliveSet = HashSet<Int>()
+        for (ci in 0 until nc) if (alive[ci]) aliveSet.add(cand[ci])
+        val candSet = cand.toHashSet()
+        val order = (0 until nActs).sortedWith(
+            compareBy<Int> { if (it in aliveSet) 0 else if (it in candSet) 1 else 2 }
+                .thenByDescending { value[it] }
+        )
+        return Result(
+            IntArray(nActs) { acts[order[it]] },
+            FloatArray(nActs) { value[order[it]] },
+            IntArray(nActs) { count[order[it]] },
+        )
+    }
+
+    private fun mean(a: FloatArray, n: Int): Double {
+        var s = 0.0
+        for (i in 0 until n) s += a[i]
+        return s / n
+    }
+}
