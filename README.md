@@ -46,6 +46,27 @@ computer opponent. Everything runs on the phone: there is no server.
 The AI only ever uses information it could legitimately see: never your
 discards, never your face-down fantasyland hand.
 
+### Measured strength
+
+All matches are duplicate (every deal played twice with seats swapped).
+
+| Comparison | Result |
+| --- | --- |
+| Each training generation vs the previous one | steady gains for ~25 generations, then flattening |
+| Search (64 rollouts per candidate) vs the bare network | +0.6 ± 0.3 points/hand |
+| Search (256 rollouts per candidate) vs the bare network | +1.3 ± 0.3 points/hand |
+
+With 256 rollouts the AI reaches fantasyland on about 28% of hands and fouls
+about 24%. More thinking time means more rollouts, so the "thinking time"
+setting in the app is a real strength dial. The value of being in fantasyland
+was measured from self-play at roughly 11–12 points and is used as the bonus
+for reaching it.
+
+Known limits: the network is small and was trained for a few hours on four
+CPU cores; it has not been tested against expert humans or commercial
+solvers. `training/loop.sh` continues from any saved network if you want to
+train it further.
+
 ## Building
 
 ```
