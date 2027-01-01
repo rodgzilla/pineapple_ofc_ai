@@ -39,6 +39,10 @@ computer opponent. Everything runs on the phone: there is no server.
    cards dealt at random, both sides following the network — and keeps the
    move with the best average. All candidates face the same deals, and clearly
    worse ones are dropped early, so the time goes to the close decisions.
+   The end of the hand is not sampled: once only the last player's final
+   draw remains, the result is the exact average over every possible draw
+   with the best placement for each, and the move before that is chosen by
+   the same exact calculation instead of by the network.
 3. **Fantasyland.** A 14-card hand is solved exactly by trying every legal
    arrangement. When the opponent is in fantasyland the search samples hands
    they might hold and how they would set them.
@@ -59,6 +63,10 @@ within 0.15 points of it, in which case it also counts as correct. Positions
 that are ambiguous, or where the best move is obvious (runner-up more than
 3 points behind), are discarded. `trainer puzzles` prints sample puzzles.
 
+Last-street puzzles (you act first, the opponent has one draw to come) are
+solved exactly: every legal move is valued over every possible draw, so
+there is no sampling error and the margins are tighter (0.02 / 0.2 points).
+
 After you answer, the app explains the best move. The explanation is built
 from the playouts themselves, with fixed sentence templates and no language
 model: for the best move and for yours it records how each row ended, how
@@ -76,12 +84,26 @@ All matches are duplicate (every deal played twice with seats swapped).
 | Each training generation vs the previous one | steady gains for ~25 generations, then flattening |
 | Search (64 rollouts per candidate) vs the bare network | +0.6 ± 0.3 points/hand |
 | Search (256 rollouts per candidate) vs the bare network | +1.3 ± 0.3 points/hand |
+| Search with exact endings vs without, 128 rollouts each, 1500 deals | +0.19 ± 0.19 points/hand |
 
 With 256 rollouts the AI reaches fantasyland on about 28% of hands and fouls
 about 24%. More thinking time means more rollouts, so the "thinking time"
 setting in the app is a real strength dial. The value of being in fantasyland
 was measured from self-play at roughly 11–12 points and is used as the bonus
 for reaching it.
+
+Two further measurements (`trainer regret`, `trainer quality`, `trainer agree`):
+
+- On the second-to-last move of a hand the network alone is not optimal 4.7%
+  of the time and gives up 0.10 points on average; the exact calculation
+  removes that.
+- The exact endings cost about 1.7x per rollout. At equal thinking time the
+  moves chosen with and without them are equally good within noise, so in
+  play the gain is marginal; the benefit is in late-street analysis.
+- An inner search (the searching player's next move inside each rollout
+  chosen by a small search, `Searcher.nested`) was tried and is left off:
+  at up to 32 inner rollouts it never changed a deep analysis's choice by
+  more than 0.2 points, at many times the cost.
 
 Known limits: the network is small and was trained for a few hours on four
 CPU cores; it has not been tested against expert humans or commercial

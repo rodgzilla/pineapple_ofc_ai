@@ -329,7 +329,8 @@ private fun AnswerPanel(t: TrainingUi, onNext: () -> Unit, modifier: Modifier = 
                 for (p in t.plan) Bullet(p)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Percentages are how the hand ended across thousands of playouts of this position.",
+                    if (t.exact) "The move values are exact: every possible final draw was counted. The percentages come from playouts."
+                    else "Percentages are how the hand ended across thousands of playouts of this position.",
                     color = Palette.Muted, fontSize = 11.sp,
                 )
             }

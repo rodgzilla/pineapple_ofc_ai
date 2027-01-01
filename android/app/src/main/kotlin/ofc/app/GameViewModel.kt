@@ -64,6 +64,8 @@ data class TrainingUi(
     val table: List<Triple<String, String, String>> = emptyList(),
     /** What the best move is compared with: "Yours" or "Runner-up". */
     val comparedWith: String = "",
+    /** The move values were computed exactly rather than estimated from playouts. */
+    val exact: Boolean = false,
 )
 
 data class UiState(
@@ -340,7 +342,7 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
                     stage = TrainStage.ANSWER, correct = correct, loss = loss, lines = lines,
                     solved = t.solved + if (correct) 1 else 0, lossSum = t.lossSum + loss,
                     plan = emptyList(), reasons = emptyList(), table = emptyList(),
-                    comparedWith = if (correct) "Runner-up" else "Yours",
+                    comparedWith = if (correct) "Runner-up" else "Yours", exact = p.exact,
                 ),
             )
         }

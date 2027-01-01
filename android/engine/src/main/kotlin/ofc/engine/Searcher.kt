@@ -27,6 +27,8 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
          * the deals both were played on (0 for the best, NaN if not rolled out).
          */
         val deficitSe: FloatArray = FloatArray(actions.size) { Float.NaN },
+        /** True when nothing was sampled: the values are exact for the cards this player has not seen. */
+        val exact: Boolean = false,
     ) {
         val best get() = actions[0]
         fun valueOf(action: Int): Float = values[actions.indexOf(action)]
@@ -34,7 +36,15 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
 
     private class Worker(net: Net, tables: RowTables, seed: Long) {
         val sim = Sim(net, seed)
+        /** Scratch state for playouts inside playouts. */
+        val inner = Sim(net, seed + 1)
         val deck = IntArray(52)
+        val innerDeck = IntArray(52)
+        val tail = TailSolver()
+        var exactValue = 0.0
+        val candA = IntArray(8)
+        val candPrior = FloatArray(8)
+        val candSum = DoubleArray(8)
         val solver = FlSolver(tables)
         val hand = IntArray(Rules.FANTASY_CARDS)
     }
@@ -52,6 +62,26 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
     var priorMargin = 5f
     var flSamples = 48
     var eliminationZ = 3.0
+
+    /**
+     * End every playout with the exact average over the last mover's final
+     * draw (best placement for each draw) instead of one random draw.
+     */
+    var exactTail = true
+    /**
+     * Choose the second-to-last move of the hand by exact calculation (try
+     * each placement, solve the rest exactly) instead of asking the network.
+     */
+    var exactFinal = true
+    /**
+     * Inner search: the searching player's next decision inside each playout
+     * is made by running this many playouts for each of its best
+     * [nestedCandidates] moves, blended with the network's opinion (which
+     * counts as [nestedPrior] playouts). 0 = follow the network.
+     */
+    var nested = 0
+    var nestedCandidates = 3
+    var nestedPrior = 8f
 
     fun shutdown() = pool.shutdown()
 
@@ -100,7 +130,9 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
         }
         val tp = turnP.toIntArray()
         val tk = turnK.toIntArray()
-        val deterministic = tp.isEmpty() && !oppHidden
+        // Nothing left to sample: the hand is over after this move, or only the
+        // opponent's final street remains and that is solved exactly.
+        val deterministic = !oppHidden && (tp.isEmpty() || (exactTail && tp.size == 1 && myCount == 11))
 
         // Shortlist.
         val cand = ArrayList<Int>()
@@ -108,6 +140,11 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
             if (cand.size >= maxCandidates) break
             if (prior[i] < prior[byPrior[0]] - priorMargin && cand.size >= 2) break
             cand.add(i)
+        }
+        if (deterministic) {
+            // Every move can be valued exactly and cheaply: no need to trust the shortlist.
+            cand.clear()
+            cand.addAll(byPrior)
         }
         if (include >= 0) {
             val idx = acts.indexOf(include)
@@ -175,12 +212,7 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
                             sim.copyFrom(view)
                             if (sample != null) sim.setFantasyBoard(q, sample.board)
                             sim.apply(p, acts[cand[ci]], cards, off, k)
-                            var pos = 0
-                            for (i in tp.indices) {
-                                sim.chooseAndApply(tp[i], w.deck, pos, tk[i], 0f)
-                                pos += tk[i]
-                            }
-                            results[ci][s] = sign * sim.result0()
+                            results[ci][s] = (sign * playout(w, sim, tp, tk, 0, w.deck, 0, n, p, true, rng)).toFloat()
                         }
                         s += threads
                     }
@@ -230,6 +262,7 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
             for (ci in 0 until nc) {
                 if (ci == lead) { se[cand[ci]] = 0f; continue }
                 val n = minOf(ran[ci], ran[lead])
+                if (deterministic) { se[cand[ci]] = 0f; continue }
                 if (n < 2) continue
                 var sum = 0.0; var sq = 0.0
                 val a = results[lead]; val b = results[ci]
@@ -243,7 +276,107 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
             FloatArray(nActs) { value[order[it]] },
             IntArray(nActs) { count[order[it]] },
             FloatArray(nActs) { se[order[it]] },
+            deterministic,
         )
+    }
+
+    /**
+     * Plays the remaining turns `tp[from..]` on [sim] from `deck[pos until n]`
+     * and returns the result for player 0.
+     *
+     * @param hero the searching player, whose next decision may use the inner search
+     * @param deep whether the expensive refinements (inner search, exact second-to-last move) apply
+     */
+    private fun playout(
+        w: Worker, sim: Sim, tp: IntArray, tk: IntArray, from: Int,
+        deck: IntArray, pos0: Int, n: Int, hero: Int, deep: Boolean, rng: Rng?,
+    ): Double {
+        var pos = pos0
+        var nestedLeft = deep && nested > 0
+        for (i in from until tp.size) {
+            val pl = tp[i]
+            val k = tk[i]
+            val lastTurn = i == tp.size - 1
+            // Only the last mover's final street is left and the other player is done: solve it exactly.
+            if (lastTurn && exactTail && sim.boards[pl].count() == 11 && sim.boards[1 - pl].isComplete()) {
+                return w.tail.value(sim, pl, deck, pos, n)
+            }
+            if (lastTurn && sim.boards[pl].count() == 11 && sim.boards[1 - pl].isComplete()) {
+                sim.chooseFinalExact(pl, deck, pos)
+            } else if (deep && exactFinal && exactTail && i == tp.size - 2 && sim.boards[pl].count() == 11 &&
+                sim.boards[1 - pl].count() == 11
+            ) {
+                // Second-to-last move of the hand: every placement can be valued exactly.
+                exactSecondToLast(w, sim, pl, deck, pos, n)
+                return if (pl == 0) w.exactValue else -w.exactValue
+            } else if (nestedLeft && pl == hero) {
+                nestedLeft = false
+                sim.apply(pl, innerChoice(w, sim, tp, tk, i, deck, pos, n, hero, rng!!), deck, pos, k)
+            } else {
+                sim.chooseAndApply(pl, deck, pos, k, 0f)
+            }
+            pos += k
+        }
+        return sim.result0().toDouble()
+    }
+
+    /**
+     * Best second-to-last move for [pl]: each placement is valued by solving
+     * the opponent's final street exactly. Leaves its value (for [pl]) in the worker.
+     */
+    private fun exactSecondToLast(w: Worker, sim: Sim, pl: Int, deck: IntArray, pos: Int, n: Int): Int {
+        val b = sim.boards[pl]
+        var bestA = -1
+        var bestV = Double.NEGATIVE_INFINITY
+        for (a in Actions.STREET) {
+            if (!Actions.isLegal(a, b)) continue
+            for (c in 0 until 3) { val d = Actions.dest(a, c); if (d != Actions.DISCARD) b.add(d, deck[pos + c]) }
+            val v0 = w.tail.value(sim, 1 - pl, deck, pos + 3, n)
+            for (c in 2 downTo 0) { val d = Actions.dest(a, c); if (d != Actions.DISCARD) b.removeLast(d) }
+            val v = if (pl == 0) v0 else -v0
+            if (v > bestV) { bestV = v; bestA = a }
+        }
+        w.exactValue = bestV
+        return bestA
+    }
+
+    /** The hero's move at turn [i], chosen by a small search rather than by the network alone. */
+    private fun innerChoice(
+        w: Worker, sim: Sim, tp: IntArray, tk: IntArray, i: Int,
+        deck: IntArray, pos: Int, n: Int, hero: Int, rng: Rng,
+    ): Int {
+        val k = tk[i]
+        val bestIdx = sim.evaluate(hero, deck, pos, k)
+        // shortlist by the network
+        var nc = 0
+        val used = BooleanArray(sim.nActs)
+        while (nc < nestedCandidates && nc < sim.nActs) {
+            var b = -1
+            for (j in 0 until sim.nActs) if (!used[j] && (b < 0 || sim.vals[j] > sim.vals[b])) b = j
+            if (nc > 0 && sim.vals[b] < sim.vals[bestIdx] - 3f) break
+            used[b] = true
+            w.candA[nc] = sim.acts[b]; w.candPrior[nc] = sim.vals[b]; w.candSum[nc] = 0.0
+            nc++
+        }
+        if (nc == 1) return w.candA[0]
+        val rest = n - (pos + k)
+        val sign = if (hero == 0) 1.0 else -1.0
+        for (m in 0 until nested) {
+            System.arraycopy(deck, pos + k, w.innerDeck, 0, rest)
+            rng.shuffle(w.innerDeck, rest)
+            for (c in 0 until nc) {
+                w.inner.copyFrom(sim)
+                w.inner.apply(hero, w.candA[c], deck, pos, k)
+                w.candSum[c] += sign * playout(w, w.inner, tp, tk, i + 1, w.innerDeck, 0, rest, hero, false, null)
+            }
+        }
+        var best = 0
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (c in 0 until nc) {
+            val score = (nestedPrior * w.candPrior[c] + w.candSum[c]) / (nestedPrior + nested)
+            if (score > bestScore) { bestScore = score; best = c }
+        }
+        return w.candA[best]
     }
 
     /**
@@ -285,7 +418,15 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
                         sim.apply(p, actions[ai], cards, off, k)
                         var pos = 0
                         for (i in tp.indices) {
-                            sim.chooseAndApply(tp[i], w.deck, pos, tk[i], 0f)
+                            val pl = tp[i]
+                            val eleven = sim.boards[pl].count() == 11
+                            if (i == tp.size - 1 && eleven && sim.boards[1 - pl].isComplete()) {
+                                sim.chooseFinalExact(pl, w.deck, pos)
+                            } else if (exactFinal && i == tp.size - 2 && eleven && sim.boards[1 - pl].count() == 11) {
+                                sim.apply(pl, exactSecondToLast(w, sim, pl, w.deck, pos, unknown.size), w.deck, pos, 3)
+                            } else {
+                                sim.chooseAndApply(pl, w.deck, pos, tk[i], 0f)
+                            }
                             pos += tk[i]
                         }
                         val f = sim.finals()

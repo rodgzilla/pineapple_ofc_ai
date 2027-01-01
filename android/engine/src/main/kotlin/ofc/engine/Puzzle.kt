@@ -19,6 +19,8 @@ class Puzzle(
     val gap: Float,
     /** Playout profiles for the moves a player is likely to try, keyed by action. */
     val profiles: MutableMap<Int, Profile> = HashMap(),
+    /** The values were computed exactly (every remaining draw enumerated) rather than sampled. */
+    val exact: Boolean = false,
 ) {
     /** The first move that is not accepted as correct. */
     val runnerUp get() = actions.first { it !in accepted }
@@ -51,6 +53,8 @@ class PuzzleGenerator(private val net: Net, tables: RowTables, threads: Int, see
     private val sim = Sim(net, seed xor 0x2545F491L)
     private val deck = IntArray(52) { it }
 
+    /** Streets puzzles are drawn from (repeats set the mix). */
+    var streets = intArrayOf(1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5)
     /** Playouts behind each move's explanation profile. */
     var profileSeeds = 2000
     var lineSeeds = 384
@@ -63,6 +67,9 @@ class PuzzleGenerator(private val net: Net, tables: RowTables, threads: Int, see
      * hinge on them are discarded rather than presented as having one right answer.
      */
     var clearMargin = 0.4f
+    /** The same two margins for positions that are solved exactly. */
+    var exactEqualMargin = 0.02f
+    var exactClearMargin = 0.2f
     /** How many standard errors a worse move must be behind to count as settled. */
     var settledZ = 3.0f
     /** Skip positions where the runner-up is this far behind: too obvious to be worth solving. */
@@ -82,9 +89,10 @@ class PuzzleGenerator(private val net: Net, tables: RowTables, threads: Int, see
     private fun attempt(): Puzzle? {
         rng.shuffle(deck)
         val hero = 0
-        val first = rng.nextInt(2)
         // later streets come up a little less often: they have fewer real decisions
-        val street = intArrayOf(1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5)[rng.nextInt(12)]
+        val street = streets[rng.nextInt(streets.size)]
+        // Acting last on the final street is arithmetic, not strategy: on street 5 the solver acts first.
+        val first = if (street == 5) hero else rng.nextInt(2)
         sim.reset()
         var pos = 0
         for (s in 1..5) {
@@ -105,6 +113,9 @@ class PuzzleGenerator(private val net: Net, tables: RowTables, threads: Int, see
         val res = deepSearch.search(sim, 0, deck, pos, k, 120_000, deepSeeds)
         val n = res.actions.size
         if (n < 2) return null
+        // Exact values carry no sampling error, so much smaller differences are meaningful.
+        val equalMargin = if (res.exact) exactEqualMargin else equalMargin
+        val clearMargin = if (res.exact) exactClearMargin else clearMargin
         val accepted = HashSet<Int>()
         accepted.add(res.best)
         var gap = Float.MAX_VALUE
@@ -132,7 +143,7 @@ class PuzzleGenerator(private val net: Net, tables: RowTables, threads: Int, see
         return Puzzle(
             sim.boards[0].copy(), sim.boards[1].copy(), sim.disc[0].copyOf(sim.nDisc[0]),
             IntArray(k) { deck[pos + it] }, street, heroFirst,
-            res.actions, res.values, res.rollouts, accepted, gap, profiles,
+            res.actions, res.values, res.rollouts, accepted, gap, profiles, res.exact,
         )
     }
 

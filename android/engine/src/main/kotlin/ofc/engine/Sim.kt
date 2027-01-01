@@ -136,6 +136,25 @@ class Sim(val net: Net?, seed: Long) {
         return a
     }
 
+    /**
+     * The last move of the hand: the opponent is finished, so [p] simply takes
+     * whichever placement scores best. Applies it and returns the action.
+     */
+    fun chooseFinalExact(p: Int, cards: IntArray, off: Int): Int {
+        val b = boards[p]
+        var bestA = -1
+        var bestV = Float.NEGATIVE_INFINITY
+        for (a in Actions.STREET) {
+            if (!Actions.isLegal(a, b)) continue
+            for (i in 0 until 3) { val d = Actions.dest(a, i); if (d != Actions.DISCARD) b.add(d, cards[off + i]) }
+            val v = if (p == 0) result0() else -result0()
+            for (i in 2 downTo 0) { val d = Actions.dest(a, i); if (d != Actions.DISCARD) b.removeLast(d) }
+            if (v > bestV) { bestV = v; bestA = a }
+        }
+        apply(p, bestA, cards, off, 3)
+        return bestA
+    }
+
     /** Active features of the current position from [p]'s point of view. */
     fun features(p: Int, out: IntArray): Int {
         var n = 0

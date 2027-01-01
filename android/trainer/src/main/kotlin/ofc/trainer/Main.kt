@@ -20,6 +20,9 @@ fun main(args: Array<String>) {
         "bench" -> bench(opts)
         "show" -> show(opts)
         "puzzles" -> puzzles(opts)
+        "regret" -> regret(opts)
+        "quality" -> quality(opts)
+        "agree" -> agree(opts)
         else -> println("usage: gen|match|bench --key value ...")
     }
 }
@@ -210,8 +213,7 @@ fun match(o: Map<String, String>) {
     fun agent(mode: String, net: Net?, t: Int): Agent {
         if (mode == "net") return NetAgent(net, 0f, 17L + t)
         val parts = mode.split(":")
-        val s = Searcher(net!!, tables, threads)
-        parts.getOrNull(3)?.let { s.maxCandidates = it.toInt() }
+        val s = searcherFor(mode, net!!, tables, threads)
         return SearchAgent(s, parts[1].toLong(), parts[2].toInt())
     }
     val t0 = System.currentTimeMillis()
@@ -356,4 +358,187 @@ fun puzzles(o: Map<String, String>) {
         }
     }
     gen.shutdown()
+}
+
+
+/**
+ * How much does the network give up on the second-to-last move of a hand
+ * (first player's final street), where the exact answer can be computed?
+ */
+fun regret(o: Map<String, String>) {
+    val net = loadNet(o["net"])!!
+    val sim = Sim(net, 1)
+    val rng = Rng((o["seed"] ?: "1").toLong())
+    val deck = IntArray(52) { it }
+    val tail = TailSolver()
+    val n = (o["count"] ?: "2000").toInt()
+    var sum = 0.0; var wrong = 0; var big = 0
+    repeat(n) {
+        rng.shuffle(deck)
+        sim.reset()
+        var pos = 0
+        // both players follow the network up to the first player's last street
+        for (street in 1..4) for (p in 0..1) {
+            val k = if (street == 1) 5 else 3
+            sim.chooseAndApply(p, deck, pos, k, 0f)
+            pos += k
+        }
+        // player 0 to make the second-to-last move with deck[pos..pos+3); player 1 draws from the rest
+        // (cards unseen by player 0: everything not on the boards, in its discards or in its hand)
+        val best = sim.evaluate(0, deck, pos, 3)
+        val netAction = sim.acts[best]
+        var bestV = Double.NEGATIVE_INFINITY; var netV = 0.0
+        val b = sim.boards[0]
+        for (a in Actions.STREET) {
+            if (!Actions.isLegal(a, b)) continue
+            for (c in 0 until 3) { val d = Actions.dest(a, c); if (d != Actions.DISCARD) b.add(d, deck[pos + c]) }
+            val v = tail.value(sim, 1, deck, pos + 3, 52)
+            for (c in 2 downTo 0) { val d = Actions.dest(a, c); if (d != Actions.DISCARD) b.removeLast(d) }
+            if (v > bestV) bestV = v
+            if (a == netAction) netV = v
+        }
+        val r = bestV - netV
+        sum += r
+        if (r > 1e-6) wrong++
+        if (r > 0.5) big++
+    }
+    println("second-to-last move, network vs exact over $n positions: average loss %.3f pts, not optimal %.1f%%, loses more than 0.5 pts %.1f%%"
+        .format(sum / n, 100.0 * wrong / n, 100.0 * big / n))
+}
+
+
+/** Builds a searcher from "search:<ms>:<seeds>[:flag=value,...]", e.g. search:100000:256:tail=0,nested=8. */
+fun searcherFor(mode: String, net: Net, tables: RowTables, threads: Int): Searcher {
+    val s = Searcher(net, tables, threads)
+    mode.split(":").getOrNull(3)?.split(",")?.forEach { kv ->
+        val (key, v) = kv.split("=")
+        when (key) {
+            "cands" -> s.maxCandidates = v.toInt()
+            "margin" -> s.priorMargin = v.toFloat()
+            "z" -> s.eliminationZ = v.toDouble()
+            "tail" -> s.exactTail = v != "0"
+            "exact" -> s.exactFinal = v != "0"
+            "nested" -> s.nested = v.toInt()
+            "nk" -> s.nestedCandidates = v.toInt()
+            "prior" -> s.nestedPrior = v.toFloat()
+            else -> error("unknown search flag $key")
+        }
+    }
+    return s
+}
+
+/**
+ * Decision quality of search configurations. Positions are taken from hands
+ * played by a quick search; each is analysed deeply once (the reference), and
+ * every configuration is charged the reference value it gives up with the
+ * move it picks. Far less noisy than playing matches.
+ */
+fun quality(o: Map<String, String>) {
+    val net = loadNet(o["net"])!!
+    val tables = loadTables(o["tables"])
+    val threads = (o["threads"] ?: "4").toInt()
+    val count = (o["count"] ?: "200").toInt()
+    val refMode = o["ref"] ?: "search:120000:2000:cands=10,margin=8,z=4"
+    val modes = o["configs"]!!.split(";")
+    val ref = searcherFor(refMode, net, tables, threads)
+    val cfg = modes.map { searcherFor(it, net, tables, threads) }
+    val line = Searcher(net, tables, threads)
+    val rng = Rng((o["seed"] ?: "1").toLong())
+    val deck = IntArray(52) { it }
+    val sim = Sim(net, 3)
+    val sum = DoubleArray(cfg.size); val sq = DoubleArray(cfg.size)
+    val wrong = IntArray(cfg.size); val seeds = LongArray(cfg.size)
+    val t0 = System.currentTimeMillis()
+    var done = 0
+    while (done < count) {
+        rng.shuffle(deck)
+        sim.reset()
+        val hero = rng.nextInt(2)
+        val street = 1 + rng.nextInt(4)
+        var pos = 0
+        outer@ for (st in 1..5) {
+            val k = if (st == 1) 5 else 3
+            for (p in 0..1) {
+                if (p == hero && st == street) {
+                    val r = ref.search(sim, p, deck, pos, k, refMode.split(":")[1].toLong(), refMode.split(":")[2].toInt())
+                    for (c in cfg.indices) {
+                        val parts = modes[c].split(":")
+                        val res = cfg[c].search(sim, p, deck, pos, k, parts[1].toLong(), parts[2].toInt())
+                        val loss = (r.values[0] - r.valueOf(res.best)).toDouble()
+                        sum[c] += loss; sq[c] += loss * loss
+                        if (res.best != r.best) wrong[c]++
+                        seeds[c] += res.rollouts[0]
+                    }
+                    done++
+                    break@outer
+                }
+                sim.apply(p, line.search(sim, p, deck, pos, k, 20_000, 64).best, deck, pos, k)
+                pos += k
+            }
+        }
+        if (done % 20 == 0 || done == count) {
+            println("after $done positions (${(System.currentTimeMillis() - t0) / 1000}s)")
+            for (c in cfg.indices) {
+                val m = sum[c] / done
+                val se = Math.sqrt(maxOf(sq[c] / done - m * m, 0.0) / done)
+                println("  %-44s loss %.3f +- %.3f  differs %4.1f%%  playouts %d".format(modes[c], m, se, 100.0 * wrong[c] / done, seeds[c] / done))
+            }
+        }
+    }
+    System.exit(0)
+}
+
+
+/**
+ * Do two deep analyses of the same positions pick the same move? Counts the
+ * positions where each is confident (3 standard errors) that its own choice
+ * beats the other's: real differences between the two models, not noise.
+ */
+fun agree(o: Map<String, String>) {
+    val net = loadNet(o["net"])!!
+    val tables = loadTables(o["tables"])
+    val threads = (o["threads"] ?: "4").toInt()
+    val count = (o["count"] ?: "60").toInt()
+    val modeA = o["a"]!!; val modeB = o["b"]!!
+    val a = searcherFor(modeA, net, tables, threads)
+    val b = searcherFor(modeB, net, tables, threads)
+    val line = Searcher(net, tables, threads)
+    val rng = Rng((o["seed"] ?: "1").toLong())
+    val deck = IntArray(52) { it }
+    val sim = Sim(net, 3)
+    var differ = 0; var real = 0; var gapA = 0.0; var gapB = 0.0
+    val t0 = System.currentTimeMillis()
+    for (done in 1..count) {
+        rng.shuffle(deck)
+        sim.reset()
+        val hero = rng.nextInt(2)
+        val street = 1 + rng.nextInt(3)
+        var pos = 0
+        outer@ for (st in 1..5) {
+            val k = if (st == 1) 5 else 3
+            for (p in 0..1) {
+                if (p == hero && st == street) {
+                    val ra = a.search(sim, p, deck, pos, k, modeA.split(":")[1].toLong(), modeA.split(":")[2].toInt(), -1)
+                    // each analysis must also roll out the other's choice to the end
+                    val rb = b.search(sim, p, deck, pos, k, modeB.split(":")[1].toLong(), modeB.split(":")[2].toInt(), ra.best)
+                    if (ra.best != rb.best) {
+                        differ++
+                        val ra2 = a.search(sim, p, deck, pos, k, modeA.split(":")[1].toLong(), modeA.split(":")[2].toInt(), rb.best)
+                        val ia = ra2.actions.indexOf(rb.best); val ib = rb.actions.indexOf(ra.best)
+                        val ga = ra2.values[0] - ra2.values[ia]; val gb = rb.values[0] - rb.values[ib]
+                        val sure = ra2.best == ra.best && ga > 3 * ra2.deficitSe[ia] && gb > 3 * rb.deficitSe[ib]
+                        if (sure) { real++; gapA += ga; gapB += gb }
+                        println("  street $st: A prefers its move by %.2f (se %.2f), B prefers its move by %.2f (se %.2f)%s"
+                            .format(ga, ra2.deficitSe[ia], gb, rb.deficitSe[ib], if (sure) "  <- real" else ""))
+                    }
+                    break@outer
+                }
+                sim.apply(p, line.search(sim, p, deck, pos, k, 20_000, 64).best, deck, pos, k)
+                pos += k
+            }
+        }
+        if (done % 10 == 0 || done == count) println("after $done positions (${(System.currentTimeMillis() - t0) / 1000}s): different choice $differ, real disagreement $real" +
+            (if (real > 0) ", average preference A %.2f B %.2f".format(gapA / real, gapB / real) else ""))
+    }
+    System.exit(0)
 }
