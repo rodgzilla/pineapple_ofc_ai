@@ -23,6 +23,7 @@ fun main(args: Array<String>) {
         "regret" -> regret(opts)
         "quality" -> quality(opts)
         "agree" -> agree(opts)
+        "sgen" -> sgen(opts)
         else -> println("usage: gen|match|bench --key value ...")
     }
 }
@@ -541,4 +542,102 @@ fun agree(o: Map<String, String>) {
             (if (real > 0) ", average preference A %.2f B %.2f".format(gapA / real, gapB / real) else ""))
     }
     System.exit(0)
+}
+
+
+/** Bytes per search-labelled record: features, search value, decision id, playouts. */
+const val SREC = SLOTS * 2 + 12
+
+/**
+ * Data generation from search. Every move of every hand is chosen by the
+ * search; for each decision, every candidate the search played out is
+ * written as one record: the position after that move and the search's value
+ * for it. Candidates of one decision share an id and were valued on the same
+ * deals, so the differences between them are far less noisy than hand results.
+ */
+fun sgen(o: Map<String, String>) {
+    val net = loadNet(o["net"])!!
+    val tables = loadTables(o["tables"])
+    val hands = o["hands"]!!.toInt()
+    val seeds = (o["seeds"] ?: "32").toInt()
+    val flProb = (o["flprob"] ?: "0.08").toFloat()
+    val explore = (o["explore"] ?: "0.15").toFloat()
+    val exactFrom = (o["exactFrom"] ?: "3").toInt()
+    val threads = (o["threads"] ?: "4").toInt()
+    val seed = (o["seed"] ?: "1").toLong()
+    val out = FileOutputStream(o["out"]!!).channel
+    val counter = AtomicInteger(0)
+    val stats = Array(threads) { Stats() }
+    val groups = LongArray(threads); val records = LongArray(threads)
+    val t0 = System.currentTimeMillis()
+    val ts = (0 until threads).map { t ->
+        thread {
+            val sim = Sim(net, seed * 1000 + t)
+            val view = Sim(net, seed * 1000 + t + 500)
+            val after = Sim(net, seed * 1000 + t + 600)
+            val rng = Rng(seed * 7919 + t * 104729 + 1)
+            val solver = FlSolver(tables)
+            val searcher = Searcher(net, tables, 1).apply {
+                maxCandidates = (o["cands"] ?: "6").toInt()
+                priorMargin = (o["margin"] ?: "4").toFloat()
+                eliminationZ = 1e9 // every candidate is played on every deal
+                flSamples = 24
+            }
+            val buf = ByteBuffer.allocate(SREC * 4096).order(ByteOrder.LITTLE_ENDIAN)
+            val feats = IntArray(64)
+            var gid = t shl 27
+            val agent = Agent { real, p, cards, off, k ->
+                val n = real.boards[p].count()
+                val street = if (n == 0) 1 else (n - 5) / 2 + 2
+                searcher.exactTail = street >= exactFrom
+                searcher.exactFinal = street >= exactFrom
+                val res = searcher.search(real, p, cards, off, k, 600_000, seeds)
+                var nc = 0
+                while (nc < res.actions.size && nc < 12 && res.rollouts[nc] > 0) nc++
+                view.copyViewFrom(real, p)
+                gid++
+                for (i in 0 until nc) {
+                    after.copyFrom(view)
+                    after.apply(p, res.actions[i], cards, off, k)
+                    val nf = after.features(p, feats)
+                    for (j in 0 until SLOTS) buf.putShort((if (j < nf) feats[j] else Feat.COUNT).toShort())
+                    buf.putFloat(res.values[i]); buf.putInt(gid); buf.putFloat(res.rollouts[i].toFloat())
+                }
+                groups[t]++; records[t] += nc
+                if (buf.remaining() < SREC * 16) { buf.flip(); synchronized(out) { out.write(buf) }; buf.clear() }
+                // Mostly the search's choice; sometimes a near-best alternative, to widen the positions seen.
+                var pick = 0
+                if (nc > 1 && rng.nextFloat() < explore) {
+                    var sum = 0.0
+                    for (i in 0 until nc) sum += Math.exp((res.values[i] - res.values[0]).toDouble())
+                    var u = rng.nextFloat() * sum
+                    for (i in 0 until nc) { u -= Math.exp((res.values[i] - res.values[0]).toDouble()); if (u <= 0) { pick = i; break } }
+                }
+                res.actions[pick]
+            }
+            val agents = arrayOf(agent, agent)
+            val deck = IntArray(52) { it }
+            val st = stats[t]
+            while (true) {
+                val h = counter.getAndIncrement()
+                if (h >= hands) break
+                rng.shuffle(deck)
+                var fl0 = rng.nextFloat() < flProb
+                var fl1 = rng.nextFloat() < flProb
+                if (fl0 && fl1) { fl0 = false; fl1 = false }
+                HandRunner.play(sim, deck, rng.nextInt(2), fl0, fl1, solver, agents)
+                st.add(sim, fl0, fl1)
+                if (t == 0 && h % 2000 < threads) println("hand $h (${(System.currentTimeMillis() - t0) / 1000}s)")
+            }
+            buf.flip()
+            synchronized(out) { out.write(buf) }
+            searcher.shutdown()
+        }
+    }
+    ts.forEach { it.join() }
+    out.close()
+    val s = Stats()
+    for (x in stats) s.merge(x)
+    println("generated $hands hands, ${groups.sum()} decisions, ${records.sum()} records in ${(System.currentTimeMillis() - t0) / 1000.0}s")
+    s.print()
 }

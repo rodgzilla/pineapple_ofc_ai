@@ -34,6 +34,12 @@ computer opponent. Everything runs on the phone: there is no server.
    both players, plus the player's own discards. It was trained from scratch
    by self-play (`training/loop.sh`): play games with the current network,
    label every position with how the hand ended, fit the next network, repeat.
+   It was then refined on the search's own judgement (`training/sloop.sh`):
+   hands are played with the search choosing every move, every candidate the
+   search compared is recorded with its value, and the network is fitted to
+   those values — above all to the differences between candidates of the
+   same decision, which were measured on the same deals and so carry very
+   little noise.
 2. **Search.** For each move the network shortlists candidates, then the
    engine plays the rest of the hand thousands of times for each one — unseen
    cards dealt at random, both sides following the network — and keeps the
@@ -85,6 +91,8 @@ All matches are duplicate (every deal played twice with seats swapped).
 | Search (64 rollouts per candidate) vs the bare network | +0.6 ± 0.3 points/hand |
 | Search (256 rollouts per candidate) vs the bare network | +1.3 ± 0.3 points/hand |
 | Search with exact endings vs without, 128 rollouts each, 1500 deals | +0.19 ± 0.19 points/hand |
+| Network refined on search results vs before, no search, 20000 deals | +0.59 ± 0.05 points/hand |
+| The same two networks with search (128 rollouts each), 1640 deals | +0.28 ± 0.18 points/hand |
 
 With 256 rollouts the AI reaches fantasyland on about 28% of hands and fouls
 about 24%. More thinking time means more rollouts, so the "thinking time"
@@ -92,7 +100,16 @@ setting in the app is a real strength dial. The value of being in fantasyland
 was measured from self-play at roughly 11–12 points and is used as the bonus
 for reaching it.
 
-Two further measurements (`trainer regret`, `trainer quality`, `trainer agree`):
+The refinement on search results ran for four generations of 15,000
+search-played hands each (about an hour per generation on four cores). The
+gain without search per generation was +0.29, +0.11, +0.09 and +0.05
+points/hand, so it was still improving, slowly, when it was stopped. Fitting
+the plain values alone gave only +0.05 on the first data; the gain comes
+from fitting the differences between candidates of the same decision. With
+search on both sides the improvement is smaller and not statistically firm
+at the number of deals played.
+
+Further measurements (`trainer regret`, `trainer quality`, `trainer agree`):
 
 - On the second-to-last move of a hand the network alone is not optimal 4.7%
   of the time and gives up 0.10 points on average; the exact calculation
@@ -107,7 +124,7 @@ Two further measurements (`trainer regret`, `trainer quality`, `trainer agree`):
 
 Known limits: the network is small and was trained for a few hours on four
 CPU cores; it has not been tested against expert humans or commercial
-solvers. `training/loop.sh` continues from any saved network if you want to
+solvers. `training/sloop.sh` continues from any saved network if you want to
 train it further.
 
 ## Building
@@ -126,7 +143,11 @@ the APK as a build artifact.
 ```
 cd android && ./gradlew :trainer:installDist
 python3 -m venv venv && venv/bin/pip install torch numpy
+# from scratch, by self-play:
 PYTHON=venv/bin/python training/loop.sh <run dir> <first gen> <last gen> <hands per gen>
+# refine an existing network on search results
+# (needs <run dir>/r<first gen>.bin and <run dir>/t0.bin, e.g. the app's net.bin and tables.bin):
+PYTHON=venv/bin/python training/sloop.sh <run dir> <first gen> <last gen> <hands per gen>
 ```
 
 The trainer can also play matches between networks, with or without search:

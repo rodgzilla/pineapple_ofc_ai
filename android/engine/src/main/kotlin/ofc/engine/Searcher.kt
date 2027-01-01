@@ -54,6 +54,11 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
     private val pool = Executors.newFixedThreadPool(threads) { r ->
         Thread(r, "ofc-search").apply { isDaemon = true }
     }
+    /** Runs the per-thread tasks; a single-threaded searcher runs inline (used for data generation). */
+    private fun <T> runAll(tasks: List<Callable<T>>): List<java.util.concurrent.Future<T>> =
+        if (threads == 1) tasks.map { java.util.concurrent.CompletableFuture.completedFuture(it.call()) }
+        else pool.invokeAll(tasks)
+
     private val workers = Array(threads) { Worker(net, tables, 1000L + it) }
     private val view = Sim(net, 7)
     private val seedCounter = AtomicLong(0x1234567)
@@ -157,7 +162,7 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
         // Opponent in fantasyland: sample hands they might hold and how they would set them.
         var samples: List<FlSample> = emptyList()
         if (oppHidden) {
-            samples = pool.invokeAll((0 until threads).map { t ->
+            samples = runAll((0 until threads).map { t ->
                 Callable {
                     val w = workers[t]
                     val out = ArrayList<FlSample>()
@@ -190,7 +195,7 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
             if (done > 0 && System.nanoTime() >= deadline) break
             val batch = minOf(seedCap - done, threads * 2)
             val from = done
-            pool.invokeAll((0 until threads).map { t ->
+            runAll((0 until threads).map { t ->
                 Callable {
                     val w = workers[t]
                     val sim = w.sim
@@ -404,7 +409,7 @@ class Searcher(val net: Net, val tables: RowTables, val threads: Int) {
         }
         val tp = turnP.toIntArray(); val tk = turnK.toIntArray()
         val seedBase = seedCounter.addAndGet(0x9E3779B97F4A7C15uL.toLong())
-        val parts = pool.invokeAll((0 until threads).map { t ->
+        val parts = runAll((0 until threads).map { t ->
             Callable {
                 val w = workers[t]
                 val sim = w.sim
