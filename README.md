@@ -91,8 +91,9 @@ All matches are duplicate (every deal played twice with seats swapped).
 | Search (64 rollouts per candidate) vs the bare network | +0.6 ± 0.3 points/hand |
 | Search (256 rollouts per candidate) vs the bare network | +1.3 ± 0.3 points/hand |
 | Search with exact endings vs without, 128 rollouts each, 1500 deals | +0.19 ± 0.19 points/hand |
-| Network refined on search results vs before, no search, 20000 deals | +0.59 ± 0.05 points/hand |
-| The same two networks with search (128 rollouts each), 1640 deals | +0.28 ± 0.18 points/hand |
+| Network refined on search results (10 generations) vs before, no search, 20000 deals | +1.03 ± 0.05 points/hand |
+| The same after 4 generations, both sides with search (128 rollouts each), 1640 deals | +0.28 ± 0.18 points/hand |
+| Generation 10 vs generation 4, both sides with search (128 rollouts each), 1600 deals | +0.53 ± 0.19 points/hand |
 
 With 256 rollouts the AI reaches fantasyland on about 28% of hands and fouls
 about 24%. More thinking time means more rollouts, so the "thinking time"
@@ -100,14 +101,15 @@ setting in the app is a real strength dial. The value of being in fantasyland
 was measured from self-play at roughly 11–12 points and is used as the bonus
 for reaching it.
 
-The refinement on search results ran for four generations of 15,000
+The refinement on search results has run for ten generations of 15,000
 search-played hands each (about an hour per generation on four cores). The
-gain without search per generation was +0.29, +0.11, +0.09 and +0.05
-points/hand, so it was still improving, slowly, when it was stopped. Fitting
-the plain values alone gave only +0.05 on the first data; the gain comes
-from fitting the differences between candidates of the same decision. With
-search on both sides the improvement is smaller and not statistically firm
-at the number of deals played.
+gain without search per generation was +0.29, +0.11, +0.09, +0.05, +0.05,
+0.00, +0.10, +0.06, +0.11 and +0.14 points/hand (each ± 0.03–0.04), so it
+had not flattened when this network was taken. Fitting the plain values
+alone gave only +0.05 on the first data; the gain comes from fitting the
+differences between candidates of the same decision. The improvement also
+holds with search on both sides, where it is smaller than without search
+but clearly positive.
 
 Further measurements (`trainer regret`, `trainer quality`, `trainer agree`):
 
